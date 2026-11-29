@@ -251,6 +251,31 @@ test('requirement 8: over maxOpsPerRun → refused; failed calls do not burn quo
   }
 });
 
+test('requirement 8b (M3 guard): store-level rejection → ok:false, wrote unmoved, rejected +1, quota slot preserved', async () => {
+  const tight: Policy = { ...policy, profile: { ...policy.profile, maxOpsPerRun: 1 } };
+  const ctx = startTurn({ policy: tight });
+  try {
+    // UPDATE with an unknown id: every tool-layer gate passes (id non-empty,
+    // changes valid, quota unfilled) — the only thing that can bounce it is
+    // commitOps inside settleProfileOp. RED criterion: move `ctx.wrote += 1`
+    // above the `applied.length === 1` check → this call miscounts, the ADD
+    // below hits the quota, and this test goes red.
+    const r = result(await write.execute({ op: 'UPDATE', id: 'p-nonexistent', changes: { content: 'x' }, why: '测试' }));
+    assert.equal(r.ok, false);
+    assert.match(r.reason ?? '', /unknown or inactive entry: p-nonexistent/);
+    assert.equal(ctx.wrote, 0, 'a store-rejected op must not count as a write');
+    assert.equal(ctx.rejected, 1, 'the execute wrapper counts exactly one rejection');
+    assert.equal(loadProfile(guard, profileFile()).partitions.interest!.entries.length, 0, 'profile content unchanged');
+    // the very next valid ADD must succeed: the failed call must not have
+    // burned the quota slot (maxOpsPerRun=1 leaves no room for such a leak)
+    const ok = result(await write.execute({ op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current', content: '成功条', temporal: 'volatile', evidenceRefs: ['o1'] }));
+    assert.equal(ok.ok, true, 'quota slot survives a store-level rejection');
+    assert.equal(ctx.wrote, 1, 'the successful ADD is the one that counts');
+  } finally {
+    endTurn(ctx);
+  }
+});
+
 test('NOOP counts as a delivered verdict without touching the disk', async () => {
   const ctx = startTurn();
   try {

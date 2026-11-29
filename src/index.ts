@@ -33,6 +33,7 @@ import { runBookDoneMigrations } from './ledger/archive.js';
 import { buildNotepadTool } from './notepad/tool.js';
 import { notepadFilePath } from './notepad/store.js';
 import { createProfileTools } from './profile/person-tool.js';
+import { createPersonFallbackGuard } from './profile/fallback-guard.js';
 import { buildExcerptTool } from './excerpt/tool.js';
 import { excerptFilePath } from './excerpt/excerpt.js';
 import { startBilibiliSource } from './sources/bilibili.js';
@@ -265,20 +266,12 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
   // buildEngineRoomAllowList 不改：作用域注册自带 restrict 豁免。
   // R3 (rework attempt 2)：幂等守卫。老宿主上 attachPersonTools 每次
   // 创建/复用引擎室都会失败并走到这里，没有守卫就是轮换 N 次、全局层叠 N 份
-  // person_write/person_read（2026-10-17 62 工具泄漏同类问题）。守卫是
-  // 同步置位的（inject 回调是异步挂的，靠它置位会漏掉连续两次 fallback）；
-  // 生命周期 dispose 复位，重载后可重新注册（与 preset dispose 同一纪律）。
-  let personFallbackRegistered = false;
-  deps.personToolsFallback = (why: string): void => {
-    if (personFallbackRegistered) {
-      try {
-        appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), {
-          event: 'person_tool_fallback_already', reason: why,
-        });
-      } catch { /* audit must never break startup */ }
-      return;
-    }
-    personFallbackRegistered = true;
+  // person_write/person_read（2026-10-17 62 工具泄漏同类问题）。守卫逻辑
+  // （同步置位 + already 审计）抽到 profile/fallback-guard.ts，行为由
+  // tests/person-fallback.test.ts 守着；同步置位的纪律不变——inject 回调是
+  // 异步挂的，靠它置位会漏掉连续两次 fallback。生命周期 dispose 复位
+  // （personFallback.reset()），重载后可重新注册（与 preset dispose 同一纪律）。
+  const performPersonFallbackRegister = (why: string): void => {
     ctx.inject(['tools'], (scoped: unknown) => {
       const audit = (entry: Record<string, unknown>): void => {
         try {
@@ -324,6 +317,16 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
       }
     });
   };
+  // R3 守卫本体（fallback-guard.ts）：第一次 → 同步置位 + 一次注册动作；
+  // 重复 → 只落 person_tool_fallback_already（带 reason）。审计落盘失败
+  // 不得破坏启动（工厂内 try/catch，guard.assert 抛错也吞掉——原语义）。
+  const personFallback = createPersonFallbackGuard({
+    audit: (entry: Record<string, unknown>): void => {
+      appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), entry);
+    },
+    performRegister: performPersonFallbackRegister,
+  });
+  deps.personToolsFallback = (why: string): void => { personFallback.register(why); };
   setRuntime({
     paths,
     guard,
@@ -808,7 +811,7 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
       // fallback guard resets too, so a reload re-registers instead of
       // silently never doing it again.
       detachEngineRoomPersonTools();
-      personFallbackRegistered = false;
+      personFallback.reset();
       const undoPreset = presetDisposer;
       presetDisposer = undefined;
       if (typeof undoPreset === 'function') {

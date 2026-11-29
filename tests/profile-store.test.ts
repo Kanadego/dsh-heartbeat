@@ -249,6 +249,47 @@ test('H-17: an unusable factory schema yields no schema and still records ADDs',
   assert.equal(r.applied.length, 1);
   assert.equal(doc.partitions.interest!.entries.length, 1);
 });
+test('HB-21 v2.4.0: wipe also removes the dated snapshot archives and pre-restore backups', () => {
+  const dataDir = workspace().dataDir;
+  // the two v2.4.0 patterns: dated snapshot archives (restore basepoints) and
+  // the pre-restore backups restoreAt writes (plain + `-N` suffix variant)
+  fs.writeFileSync(path.join(dataDir, 'profile_snapshot.1795939006099.json'), '{"version":1}', 'utf8');
+  fs.writeFileSync(path.join(dataDir, 'profile.json.before-restore-20261129080028'), 'x', 'utf8');
+  fs.writeFileSync(path.join(dataDir, 'profile.json.before-restore-20261129080028-1'), 'x', 'utf8');
+  // control group: names that look profile-ish but must survive a wipe —
+  // settings, weekly reports, audit logs, seeds, and a bare profile.txt
+  fs.mkdirSync(path.join(dataDir, 'settings'), { recursive: true });
+  const keepSettings = path.join(dataDir, 'settings', 'policy.json');
+  fs.writeFileSync(keepSettings, '{}', 'utf8');
+  fs.mkdirSync(path.join(dataDir, 'weekly'), { recursive: true });
+  const keepWeekly = path.join(dataDir, 'weekly', 'report.md');
+  fs.writeFileSync(keepWeekly, '# w', 'utf8');
+  const keepLogs = path.join(dataDir, 'logs', 'heartbeat.jsonl'); // created by beforeEach
+  const keepSeeds = path.join(dataDir, 'seeds.jsonl');
+  fs.writeFileSync(keepSeeds, '', 'utf8');
+  const keepBare = path.join(dataDir, 'profile.txt');
+  fs.writeFileSync(keepBare, 'not a profile doc', 'utf8');
+
+  const removed = wipeProfile(guard, dataDir);
+  // each new pattern has at least one file ONLY it matches, so deleting that
+  // single regex turns its assertion red:
+  //   - drop /^profile_snapshot\.\d+\.json$/     → the snapshot archive survives
+  //   - drop /^profile\.json\.before-restore-\d{14}(-\d+)?$/ → both backups survive
+  //     (the plain one pins the 14-digit run, the `-1` one pins the `(-\d+)?` branch)
+  assert.ok(removed.includes('profile_snapshot.1795939006099.json'));
+  assert.ok(removed.includes('profile.json.before-restore-20261129080028'));
+  assert.ok(removed.includes('profile.json.before-restore-20261129080028-1'));
+  assert.equal(fs.existsSync(path.join(dataDir, 'profile_snapshot.1795939006099.json')), false);
+  assert.equal(fs.existsSync(path.join(dataDir, 'profile.json.before-restore-20261129080028')), false);
+  assert.equal(fs.existsSync(path.join(dataDir, 'profile.json.before-restore-20261129080028-1')), false);
+  // the control group must not be mis-deleted
+  assert.equal(fs.existsSync(keepSettings), true, 'settings must survive a wipe');
+  assert.equal(fs.existsSync(keepWeekly), true, 'weekly reports must survive a wipe');
+  assert.equal(fs.existsSync(keepLogs), true, 'audit logs must survive a wipe');
+  assert.equal(fs.existsSync(keepSeeds), true, 'seeds must survive a wipe');
+  assert.equal(fs.existsSync(keepBare), true, 'a bare profile.txt is not profile data');
+});
+
 test('HB-21: wipe removes everything the profile can be rebuilt from', () => {
   const dataDir = workspace().dataDir;
   // a real profile, written through the real pipeline
