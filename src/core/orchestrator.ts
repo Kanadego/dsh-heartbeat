@@ -42,6 +42,7 @@ import { shouldConsolidate, runConsolidation } from '../profile/consolidate.js';
 import { snapshotIfDue } from '../profile/snapshot.js';
 import { buildDigest, profileTopicEntries } from '../profile/digest.js';
 import { loadProfile, profileFilePath } from '../profile/store.js';
+import { createProfileTools } from '../profile/person-tool.js';
 import { recordPresence } from '../rhythm/rhythm.js';
 import { pruneAuditFile } from './audit-log.js';
 import { ensureRegistered, sendNewMessageHint, sendWeeklyReadyHint } from '../notify/notify.js';
@@ -82,6 +83,12 @@ export interface OrchestratorDeps {
    * `extraTools`, comma-separated in the composition entry). Only names that
    * actually exist in the global layer are applied. */
   extraTools?: string[];
+  /** v2.4.0: legacy-host fallback for the engine-room person tools, wired by
+   * the plugin entry (index.ts owns `ctx.inject(['tools'])`). Called when
+   * scoped registration on the agent is unavailable (no ToolRuntime, register
+   * threw, or no disposer came back) — the fallback registers globally with a
+   * `when` home-session gate and audits `person_tool_when_unsupported`. */
+  personToolsFallback?: (why: string) => void;
 }
 
 /** Live-reschedule hook: the settings card may change the interval at runtime. */
@@ -427,6 +434,10 @@ export function resetHomeSession(guard: PathGuard, paths: WorkspacePaths, id: st
 export function resetHomeAgent(): void {
   agentPromise = null;
   homeRotatePending = null;
+  // v2.4.0: the home's person-tool hook belongs to the (now released) agent.
+  // The next attach re-registers; a scoped hook on a disposed agent would only
+  // leak.
+  detachEngineRoomPersonTools();
 }
 
 // ── heartbeat agent management ──────────────────────────────────────────
@@ -555,6 +566,102 @@ export function pinEngineRoomTools(
   }
 }
 
+// ── engine-room person tools (v2.4.0, DEV-PLAN §二.1) ──────────────────────
+// person_write / person_read are registered on the ENGINE-ROOM AGENT's own
+// scope: `agentCtx.get('tools').register()` parents the tool to that agent, so
+// no other session ever receives it — scoping by REGISTRATION POSITION, not by
+// a runtime condition. Scoped registrations are exempt from the restrict
+// allow-list ("the viewing scope's own registrations remain exempt"), so
+// buildEngineRoomAllowList stays untouched.
+//
+// Rotation discipline (the 2026-10-17 lesson — 62 tools leaked into an engine
+// room because a hook was mounted twice): the disposer that register() returns
+// is held here, and every attach DETACHES the previous hook first. Rotation =
+// attach on the new agent, which by construction runs after the old agent's
+// hook is torn down.
+let personToolDisposer: (() => void) | null = null;
+
+/** Tear down the current person-tool registration (scoped disposer). Best-
+ *  effort and idempotent: a throwing disposer never breaks a beat. */
+export function detachEngineRoomPersonTools(): void {
+  const d = personToolDisposer;
+  personToolDisposer = null;
+  if (typeof d === 'function') {
+    try {
+      d();
+    } catch { /* dispose is best-effort — the next attach replaces the hook */ }
+  }
+}
+
+/** Register person_write/person_read on ONE agent's own scope.
+ *
+ * Degradation ladder (DEV-PLAN §二.1):
+ *  1. scoped registration with a working disposer → done (`person_tools=scoped`);
+ *  2. no ToolRuntime / register threw / no disposer → delegate to
+ *     `deps.personToolsFallback` (index.ts: global registration + `when` home
+ *     session gate + `person_tool_when_unsupported` audit).
+ *
+ * Call sites: makeHomeSetup (fresh create / resume / rotation target) and
+ * rePinReusedAgent (live-reuse path) — all three in this file, so the hook
+ * cannot outlive the agent it belongs to. */
+export function attachPersonTools(deps: OrchestratorDeps, agentCtx: { get(name: string): unknown }, notes: string[]): void {
+  detachEngineRoomPersonTools();
+  const tools = agentCtx.get('tools') as { register?(definition: unknown): unknown } | undefined;
+  if (!tools || typeof tools.register !== 'function') {
+    notes.push('person_tools=no-api');
+    deps.personToolsFallback?.('no-api');
+    return;
+  }
+  let definitions: unknown[];
+  try {
+    definitions = createProfileTools({
+      guard: deps.guard,
+      dataDir: deps.paths.dataDir,
+      policy: deps.policy,
+      getNow: () => Date.now(),
+    });
+  } catch (e) {
+    notes.push(`person_tools=build-threw(${String(e).slice(0, 160)})`);
+    return;
+  }
+  const disposers: unknown[] = [];
+  try {
+    for (const def of definitions) {
+      disposers.push(tools.register!(def));
+    }
+  } catch (e) {
+    // Roll back the partial registration, then hand over to the fallback.
+    for (const d of disposers) {
+      if (typeof d === 'function') {
+        try { d(); } catch { /* best-effort rollback */ }
+      }
+    }
+    notes.push(`person_tools=threw(${String(e).slice(0, 160)})`);
+    deps.personToolsFallback?.('register-threw');
+    return;
+  }
+  if (disposers.some((d) => typeof d !== 'function')) {
+    // Old host: register() landed the tools somewhere we cannot address (very
+    // likely the global layer). Never leave an un-scoped, untracked hook up:
+    // dispose what we can and let the fallback re-register behind a `when`.
+    for (const d of disposers) {
+      if (typeof d === 'function') {
+        try { d(); } catch { /* best-effort rollback */ }
+      }
+    }
+    notes.push('person_tools=no-disposer');
+    deps.personToolsFallback?.('no-disposer');
+    return;
+  }
+  personToolDisposer = () => {
+    for (const d of disposers) {
+      try { (d as () => void)(); } catch { /* dispose is best-effort */ }
+    }
+  };
+  notes.push('person_tools=scoped(person_write,person_read)');
+  appendAuditLine(deps.paths.logsDir + '/heartbeat.jsonl', { event: 'person_tool_registered', mode: 'scoped' });
+}
+
 /** Poll the agent-visible tool surface until `name` shows up.
  *
  * DSH 0.2.2-rc.1 timing gap (2026-11-08): `presets.mount()` resolving does NOT
@@ -668,6 +775,16 @@ export function makeHomeSetup(deps: OrchestratorDeps): (agentCtx: { get(name: st
       }
     }
     pinEngineRoomTools(deps, agentCtx, notes);
+    // v2.4.0: person_write/person_read ride on THIS agent's scope, after the
+    // restrict pin (scoped registrations are restrict-exempt by contract).
+    // Runs on every fresh provision (create / resume / rotation target), so a
+    // rotation re-attaches by construction — and attachPersonTools detached
+    // the previous agent's hook first.
+    try {
+      attachPersonTools(deps, agentCtx, notes);
+    } catch (e) {
+      notes.push(`person_tools=attach-threw(${String(e).slice(0, 160)})`);
+    }
       ctx.logger.info('heartbeat: tool policy %s', notes.join(' '));
       appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'tool_policy', policy: notes.join(' ') });
   };
@@ -791,6 +908,12 @@ function rePinReusedAgent(deps: OrchestratorDeps, agent: HostAgent): void {
   } else {
     try {
       pinEngineRoomTools(deps, agentCtx, notes);
+      // v2.4.0: the live-reuse path must re-attach the person tools too — a
+      // plugin reload dropped the per-scope layers, and without this the
+      // reused home would run its consolidation turns WITHOUT person_write
+      // (the model would then deliver nothing and every run would end
+      // `consolidation_empty`).
+      attachPersonTools(deps, agentCtx, notes);
     } catch (e) {
       notes.push(`reuse-pin=threw(${String(e).slice(0, 160)})`);
     }
@@ -1290,6 +1413,21 @@ function seedAuditSink(paths: WorkspacePaths): (entry: Record<string, unknown>) 
   };
 }
 
+/** v2.4.0: the consolidation turn runs WITH tools — the engine-room agent
+ *  delivers verdicts through person_write instead of returning a JSON array.
+ *  One constant: this prefix and the prompt's own delivery rules (RULES in
+ *  consolidate.ts) must not drift apart, and the old "不要使用任何工具" line
+ *  is retired with the JSON pipeline.
+ *  R1 (rework attempt 2): the three segments MUST be joined with `+`. Adjacent
+ *  string literals are NOT concatenated in JS — ASI turns them into separate
+ *  expression statements and the constant silently keeps only the first line
+ *  (observed: length 38), dropping both the NOOP rule and the no-prose rule.
+ *  tests/person-tool.test.ts pins all three fragments to keep it fixed. */
+export const CONSOLIDATION_TURN_PREFIX =
+  '你是用户画像的合并裁决器。本轮必须用 person_write 工具逐条交单' +
+  '（ADD/UPDATE/INVALIDATE/NOOP/CHAT_SEED）；没有什么可写就交一条 why="无变化" 的 NOOP。' +
+  '不要用文字描述裁决。\n\n';
+
 /** ① 维护相 */
 async function maintenancePhase(bc: BeatContext): Promise<void> {
   throwIfAborted(bc.signal, 'maintenance');
@@ -1317,8 +1455,7 @@ async function maintenancePhase(bc: BeatContext): Promise<void> {
   if (cons.due) {
     const llm = async (prompt: string): Promise<string> => {
       if (!bc.agent) throw new Error('no heartbeat agent');
-      return agentTurn(bc.deps, bc.agent,
-        '你是用户画像的合并裁决器。不要使用任何工具。只输出一个 JSON 数组的 ops。\n\n' + prompt,
+      return agentTurn(bc.deps, bc.agent, CONSOLIDATION_TURN_PREFIX + prompt,
         'consolidation', IDLE_WAIT_TIMEOUT_MS, bc.signal);
     };
     await runConsolidation(guard, paths, policy, llm, now);

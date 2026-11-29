@@ -17,10 +17,12 @@ import {
   inboxFilePath,
 } from '../src/profile/inbox.js';
 import { runConsolidation, shouldConsolidate } from '../src/profile/consolidate.js';
+import { createProfileTools } from '../src/profile/person-tool.js';
+import { getTurnContext } from '../src/profile/turn-context.js';
 import { buildDigest, profileTopicEntries } from '../src/profile/digest.js';
 import { recordPresence, summarizeRhythm } from '../src/rhythm/rhythm.js';
 import { planBurn, executeBurn } from '../src/vault/burn-list.js';
-import { appendAuditLine } from '../src/core/audit-log.js';
+import { appendAuditLine, readAuditLines } from '../src/core/audit-log.js';
 import type { EnvSnapshot } from '../src/env/envpulse.js';
 
 const NOW = Date.parse('2026-09-06T12:00:00.000Z');
@@ -47,6 +49,20 @@ after(() => {
 });
 
 const inboxFile = () => inboxFilePath(paths.dataDir);
+
+/** The fake model's delivery channel (v2.4.0): a person_write handle bound to
+ *  this workspace. execute() resolves the turn context itself, so calling it
+ *  inside the llm callback exercises the exact production path — tools running
+ *  mid-turn against the open consolidation round. */
+function personWrite(): { execute(args: unknown): Promise<unknown> } {
+  return createProfileTools({ guard, dataDir: paths.dataDir, policy, getNow: () => NOW })[0] as never;
+}
+
+interface WriteResult {
+  ok: boolean;
+  id?: string;
+  reason?: string;
+}
 
 test('profileTopicEntries: valid interest+projects only, scored by confidence then freshness', () => {
   const entry = (over: Partial<Record<string, unknown>>): never => ({
@@ -139,44 +155,81 @@ test('shouldConsolidate: interval + backlog dual trigger', () => {
   assert.match(due.reason, /backlog/);
 });
 
-test('consolidation: fake LLM ops applied, inbox drained only on success, journal written', async () => {
+test('consolidation (v2.4.0): person_write deliveries applied, inbox drained only on success, journal written', async () => {
   inboxAppend(guard, inboxFile(), {
     kind: 'chat', at: new Date(NOW).toISOString(), ref: 'logs/heartbeat.jsonl#k1',
     note: '他连玩三天杀戮尖塔2',
   });
-  const llm = async () => JSON.stringify([
-    { op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current', content: '在玩《杀戮尖塔2》', temporal: 'volatile', confidence: 0.6, why: '观察', evidence: ['o1'] },
-    { op: 'NOOP', why: '无其他变化' },
-  ]);
+  const llm = async (): Promise<string> => {
+    const w = personWrite();
+    const added = (await w.execute({
+      op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current',
+      content: '在玩《杀戮尖塔2》', temporal: 'volatile', evidenceRefs: ['o1'], why: '观察',
+    })) as WriteResult;
+    assert.equal(added.ok, true, 'the ADD must land against the open turn');
+    await w.execute({ op: 'NOOP', why: '无其他变化' });
+    return '已用 person_write 交单';
+  };
   const run = await runConsolidation(guard, paths, policy, llm, NOW);
   assert.equal(run.ran, true);
-  assert.equal(run.applied, 2);
+  // v2.4.0 semantic: applied counts WRITES; the NOOP was a delivered verdict,
+  // not a write (the JSON pipeline counted both).
+  assert.equal(run.applied, 1);
   assert.equal(inboxCount(guard, inboxFile()), 0); // drained after success
   const digest = buildDigest(guard, paths, policy, {});
   assert.match(digest.topic, /杀戮尖塔2/);
 });
 
-test('consolidation: unusable LLM output leaves the inbox intact (§3.7)', async () => {
+test('consolidation (v2.4.0): zero person_write deliveries leave the inbox intact (§3.7, consolidation_empty)', async () => {
   inboxAppend(guard, inboxFile(), { kind: 'screen', at: 'x', ref: 'logs/heartbeat.jsonl#k2', note: '观察' });
-  const badLlm = async () => '这不是JSON';
+  const badLlm = async (): Promise<string> => '我想了想，这轮没什么值得记的。（纯文字结论，没有调用工具）';
   const run = await runConsolidation(guard, paths, policy, badLlm, NOW);
   assert.equal(run.ran, false);
+  assert.match(run.reason, /no person_write delivery/);
   assert.equal(inboxCount(guard, inboxFile()), 1); // preserved for retry next beat
+  const audit = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.ok(audit.some((l) => l.event === 'consolidation_empty'), 'the empty round must be audited');
 });
 
-test('consolidation: per-run ops cap enforced', async () => {
+test('consolidation (v2.4.0): retry once on zero deliveries, second delivery succeeds', async () => {
+  inboxAppend(guard, inboxFile(), { kind: 'chat', at: 'x', ref: 'logs/heartbeat.jsonl#retry1', note: '观察' });
+  let calls = 0;
+  const llm = async (prompt: string): Promise<string> => {
+    calls += 1;
+    if (calls === 1) return '（第一轮发呆，没交单）';
+    assert.match(prompt, /你必须用 person_write 交单/, 'the retry prompt must carry the must-deliver line');
+    const w = personWrite();
+    await w.execute({ op: 'NOOP', why: '这轮确实没什么可写' });
+    return '已补交 NOOP';
+  };
+  const run = await runConsolidation(guard, paths, policy, llm, NOW);
+  assert.equal(run.ran, true);
+  assert.equal(calls, 2);
+  assert.equal(run.applied, 0); // the NOOP is a verdict, not a write
+  assert.equal(inboxCount(guard, inboxFile()), 0);
+});
+
+test('consolidation (v2.4.0): per-run ops cap enforced by the tool quota', async () => {
   for (let i = 0; i < 5; i++) {
     inboxAppend(guard, inboxFile(), { kind: 'chat', at: 'x', ref: `logs/heartbeat.jsonl#cap${i}`, note: `观察${i}` });
   }
-  const many = Array.from({ length: 20 }, (_, i) => ({
-    op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'preference',
-    content: `条目${i}`, confidence: 0.5, why: 'x',
-    evidence: ['o1'],
-  }));
-  const llm = async () => JSON.stringify(many);
+  const llm = async (): Promise<string> => {
+    const w = personWrite();
+    for (let i = 0; i < 20; i++) {
+      await w.execute({
+        op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current',
+        content: `条目${i}`, evidenceRefs: ['o1'], why: 'x',
+      });
+    }
+    return '交了一堆';
+  };
   const run = await runConsolidation(guard, paths, policy, llm, NOW);
   assert.equal(run.ran, true);
   assert.equal(run.applied, policy.profile.maxOpsPerRun);
+  assert.equal(run.rejected, 20 - policy.profile.maxOpsPerRun, 'over-quota calls are counted as rejected');
+  const { loadProfile, profileFilePath } = await import('../src/profile/store.js');
+  const doc = loadProfile(guard, profileFilePath(paths.dataDir));
+  assert.equal(doc.partitions.interest!.entries.length, policy.profile.maxOpsPerRun);
 });
 
 test('HB-02: observations that arrive during the model call survive the commit', async () => {
@@ -186,13 +239,16 @@ test('HB-02: observations that arrive during the model call survive the commit',
   // The model call is minutes long and the beat keeps writing the same file
   // meanwhile. The old commit rewrote the inbox to '', so this second
   // observation — never shown to the model — was destroyed.
-  const llm = async () => {
+  const llm = async (): Promise<string> => {
     inboxAppend(guard, inboxFile(), {
       kind: 'screen', at: new Date(NOW + 1000).toISOString(), ref: 'logs/heartbeat.jsonl#k2', note: '模型思考期间到达',
     });
-    return JSON.stringify([
-      { op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current', content: '在玩《杀戮尖塔2》', temporal: 'volatile', confidence: 0.6, why: '观察', evidence: ['o1'] },
-    ]);
+    const w = personWrite();
+    await w.execute({
+      op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current',
+      content: '在玩《杀戮尖塔2》', temporal: 'volatile', evidenceRefs: ['o1'], why: '观察',
+    });
+    return '已交单';
   };
   const run = await runConsolidation(guard, paths, policy, llm, NOW);
   assert.equal(run.ran, true);
@@ -206,13 +262,19 @@ test('consolidation single-flight: second concurrent call is refused', async () 
   inboxAppend(guard, inboxFile(), { kind: 'chat', at: 'x', ref: 'sf1', note: '观察' });
   let release: () => void = () => {};
   const gate = new Promise<void>((r) => { release = r; });
-  const slowLlm = async () => { await gate; return '[]'; };
+  const slowLlm = async (): Promise<string> => {
+    await gate;
+    const w = personWrite();
+    await w.execute({ op: 'NOOP', why: '慢慢想，这轮没变化' });
+    return 'ok';
+  };
   const first = runConsolidation(guard, paths, policy, slowLlm, NOW);
   const second = await runConsolidation(guard, paths, policy, async () => '[]', NOW);
   assert.equal(second.ran, false);
   assert.match(second.reason, /single-flight/);
   release();
-  await first;
+  const firstResult = await first;
+  assert.equal(firstResult.ran, true);
 });
 
 test('digest: low-activity stable entries are flagged 久未验证; budget respected', async () => {
@@ -316,21 +378,26 @@ test('burn: plan previews without writing; execute shreds runtime data but prese
   assert.equal(fs.existsSync(paths.settingsDir), false);
 });
 
-// ── M3: chat seeds from consolidation (2026-09-18 spec ⑧) ─────────────────
+// ── M3: chat seeds from consolidation (2026-09-18 spec ⑧; v2.4.0 tool form) ──
+// v2.4.0 note: a seeds-only round is NOT a delivered round — the model must
+// still write profile ops or a NOOP, otherwise the run fails (§三 不收 JSON 的
+// 连带). Every test below therefore carries a NOOP verdict alongside seeds.
 
-test('spec ⑧: CHAT_SEED ops split out and written to the pool (category=chat)', async () => {
+test('spec ⑧: CHAT_SEED tool calls land in the pool (category=chat)', async () => {
   inboxAppend(guard, inboxFile(), {
     kind: 'chat', at: new Date(NOW).toISOString(), ref: 'cs1',
     note: '他说想去看新上映的那部科幻片',
   });
-  const llm = async () => JSON.stringify([
-    { op: 'CHAT_SEED', text: '他想看新上映的科幻片', topic: '科幻片' },
-    { op: 'CHAT_SEED', text: '另一个话题' },
-    { op: 'NOOP', why: '无画像变化' },
-  ]);
+  const llm = async (): Promise<string> => {
+    const w = personWrite();
+    await w.execute({ op: 'CHAT_SEED', text: '他想看新上映的科幻片', topicHint: '科幻片' });
+    await w.execute({ op: 'CHAT_SEED', text: '另一个话题' });
+    await w.execute({ op: 'NOOP', why: '无画像变化' });
+    return '已交单';
+  };
   const run = await runConsolidation(guard, paths, policy, llm, NOW);
   assert.equal(run.ran, true);
-  assert.equal(run.applied, 1); // only the NOOP counts as a profile op
+  assert.equal(run.applied, 0); // seeds are not profile writes; only the NOOP delivered
   assert.equal(inboxCount(guard, inboxFile()), 0);
   const { loadPool, seedsFilePath } = await import('../src/seeds/pool.js');
   const db = loadPool(guard, seedsFilePath(paths.dataDir));
@@ -339,18 +406,22 @@ test('spec ⑧: CHAT_SEED ops split out and written to the pool (category=chat)'
   assert.ok(chatSeeds.some((s) => s.text === '他想看新上映的科幻片' && s.topic === '科幻片'));
 });
 
-test('spec ⑧: invalid CHAT_SEED rows dropped silently; per-run cap 3 enforced', async () => {
+test('spec ⑧: blank CHAT_SEED refused; per-run cap 3 enforced across the run', async () => {
   for (let i = 0; i < 5; i++) {
     inboxAppend(guard, inboxFile(), { kind: 'chat', at: 'x', ref: `csx${i}`, note: `观察${i}` });
   }
-  const llm = async () => JSON.stringify([
-    { op: 'CHAT_SEED', text: '种子一' },
-    { op: 'CHAT_SEED', text: '   ' },           // blank text -> dropped
-    { op: 'CHAT_SEED' },                          // no text -> dropped
-    { op: 'CHAT_SEED', text: '种子二' },
-    { op: 'CHAT_SEED', text: '种子三' },
-    { op: 'CHAT_SEED', text: '种子四' },          // beyond cap 3 -> dropped
-  ]);
+  const llm = async (): Promise<string> => {
+    const w = personWrite();
+    const blank = (await w.execute({ op: 'CHAT_SEED', text: '   ' })) as WriteResult;
+    assert.equal(blank.ok, false, 'blank text must be refused');
+    for (const text of ['种子一', '种子二', '种子三', '种子四']) {
+      // no topicHint: each seed keeps its own topic (same-topic merge would
+      // collapse them and hide the cap semantics)
+      await w.execute({ op: 'CHAT_SEED', text });
+    }
+    await w.execute({ op: 'NOOP', why: '无画像变化' });
+    return '已交单';
+  };
   const run = await runConsolidation(guard, paths, policy, llm, NOW);
   assert.equal(run.ran, true);
   const { loadPool, seedsFilePath } = await import('../src/seeds/pool.js');
@@ -365,13 +436,36 @@ test('spec ⑧: same-topic chat seed merges into the existing row (addSeed seman
   for (let i = 0; i < policy.profile.consolidation.inboxBacklog; i++) {
     inboxAppend(guard, inboxFile(), { kind: 'chat', at: 'x', ref: `csm${i}`, note: `观察${i}` });
   }
-  const llm = async () => JSON.stringify([
-    { op: 'CHAT_SEED', text: '新的一句更准', topic: '科幻片' },
-  ]);
+  const llm = async (): Promise<string> => {
+    const w = personWrite();
+    await w.execute({ op: 'CHAT_SEED', text: '新的一句更准', topicHint: '科幻片' });
+    await w.execute({ op: 'NOOP', why: '无画像变化' });
+    return '已交单';
+  };
   const run = await runConsolidation(guard, paths, policy, llm, NOW);
   assert.equal(run.ran, true);
   const db = loadPool(guard, seedsFilePath(paths.dataDir));
   const rows = db.seeds.filter((s) => s.category === 'chat' && s.status === 'active');
   assert.equal(rows.length, 1);
   assert.equal(rows[0]!.text, '新的一句更准');
+});
+
+test('v2.4.0: the whole tool pipeline never leaks profile content into the audit log', async () => {
+  inboxAppend(guard, inboxFile(), {
+    kind: 'chat', at: new Date(NOW).toISOString(), ref: 'logs/heartbeat.jsonl#pc1',
+    note: '他连玩三天杀戮尖塔2',
+  });
+  const llm = async (): Promise<string> => {
+    const w = personWrite();
+    await w.execute({
+      op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current',
+      content: '在玩《杀戮尖塔2》', temporal: 'volatile', evidenceRefs: ['o1'], why: '观察',
+    });
+    return '已交单';
+  };
+  const run = await runConsolidation(guard, paths, policy, llm, NOW);
+  assert.equal(run.ran, true);
+  const auditPath = path.join(paths.dataDir, 'logs', 'heartbeat.jsonl');
+  const raw = fs.readFileSync(auditPath, 'utf8');
+  assert.ok(!raw.includes('杀戮尖塔'), 'heartbeat.jsonl must never carry profile content (requirement 12)');
 });

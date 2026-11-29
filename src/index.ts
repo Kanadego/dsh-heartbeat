@@ -16,7 +16,7 @@ import { loadUiConfig, saveUiConfig, type UiConfig } from './config/ui-config.js
 import { resolveQuietHours } from './config/quiet-hours.js';
 import { deepMerge } from './config/schema.js';
 import { setRuntime, getRuntime, getCurrentDeliveryId } from './core/runtime.js';
-import { startOrchestrator, applyHeartbeatInterval, type OrchestratorDeps } from './core/orchestrator.js';
+import { startOrchestrator, applyHeartbeatInterval, homeSessionId, detachEngineRoomPersonTools, type OrchestratorDeps } from './core/orchestrator.js';
 import type { HostSession } from './core/orchestrator.js';
 import { checkDeliverySession, type DeliverySessionVerdict } from './core/session-gate.js';
 import { installHeartbeatRpc } from './rpc.js';
@@ -32,6 +32,7 @@ import { correctionsFilePath, ledgerFilePath } from './ledger/ledger.js';
 import { runBookDoneMigrations } from './ledger/archive.js';
 import { buildNotepadTool } from './notepad/tool.js';
 import { notepadFilePath } from './notepad/store.js';
+import { createProfileTools } from './profile/person-tool.js';
 import { buildExcerptTool } from './excerpt/tool.js';
 import { excerptFilePath } from './excerpt/excerpt.js';
 import { startBilibiliSource } from './sources/bilibili.js';
@@ -252,6 +253,76 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
     agentPreset: config.agentPreset || 'heartbeat',
     extraTools: (config.extraTools ?? '').split(',').map((s) => s.trim()).filter(Boolean),
     presetRegistration: () => presetRegistration ?? Promise.resolve(),
+  };
+
+  // ── v2.4.0 引擎室 person 工具：老宿主回退注册（DEV-PLAN §二.1）─────────
+  // 常规路径在 orchestrator.ts attachPersonTools：person_write / person_read
+  // 挂在引擎室 agent 自身作用域（注册位置即边界，别的会话收不到）。这里只接
+  // 回退：宿主不支持作用域注册（无 ToolRuntime / register 抛错 / 无 disposer）
+  // 时改走全局注册 + `when` 判「当前会话是不是 home session」，并落一条
+  // person_tool_when_unsupported 审计；连 when 都不认识的最老宿主再退到
+  // execute-time gate（工具内部判 session，见 person-tool.ts isHomeSession）。
+  // buildEngineRoomAllowList 不改：作用域注册自带 restrict 豁免。
+  // R3 (rework attempt 2)：幂等守卫。老宿主上 attachPersonTools 每次
+  // 创建/复用引擎室都会失败并走到这里，没有守卫就是轮换 N 次、全局层叠 N 份
+  // person_write/person_read（2026-10-17 62 工具泄漏同类问题）。守卫是
+  // 同步置位的（inject 回调是异步挂的，靠它置位会漏掉连续两次 fallback）；
+  // 生命周期 dispose 复位，重载后可重新注册（与 preset dispose 同一纪律）。
+  let personFallbackRegistered = false;
+  deps.personToolsFallback = (why: string): void => {
+    if (personFallbackRegistered) {
+      try {
+        appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), {
+          event: 'person_tool_fallback_already', reason: why,
+        });
+      } catch { /* audit must never break startup */ }
+      return;
+    }
+    personFallbackRegistered = true;
+    ctx.inject(['tools'], (scoped: unknown) => {
+      const audit = (entry: Record<string, unknown>): void => {
+        try {
+          appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), entry);
+        } catch { /* audit must never break startup */ }
+      };
+      try {
+        const tools = (scoped as {
+          tools?: { register(definition: unknown, options?: { when?: (context: unknown) => boolean }): () => void };
+        }).tools;
+        if (!tools || typeof tools.register !== 'function') throw new Error('ToolRuntime.register unavailable on this host');
+        const homeOnly = (context: unknown): boolean =>
+          (context as { agent?: { session?: { id?: string } } }).agent?.session?.id === homeSessionId(guard, paths);
+        const gate = {
+          isHomeSession: (session: { id?: string }): boolean => homeOnly({ agent: { session } }),
+          onBlocked: (sessionId: string | null): void => {
+            try {
+              appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'person_blocked', sessionId });
+            } catch { /* audit must never break the tool */ }
+          },
+        };
+        const defs = createProfileTools({ guard, dataDir: paths.dataDir, policy, getNow: () => Date.now(), ...gate });
+        let whenUsed = true;
+        for (const def of defs) {
+          const name = (def as { name?: string }).name ?? 'person';
+          try {
+            tools.register(def, { when: homeOnly });
+          } catch {
+            // Old host without ToolRegistrationOptions: register plainly; the
+            // tool's execute-time gate enforces the same boundary (P0-3 模式).
+            whenUsed = false;
+            try {
+              tools.register(def);
+              audit({ event: 'person_tool_when_unsupported', tool: name, reason: why });
+            } catch (e2) {
+              audit({ event: 'person_tool_register_failed', tool: name, error: String(e2).slice(0, 160) });
+            }
+          }
+        }
+        audit({ event: 'person_tool_registered', mode: whenUsed ? 'global-when' : 'global-gate', registered: true, reason: why });
+      } catch (e) {
+        audit({ event: 'person_tool_register_failed', error: String(e).slice(0, 160) });
+      }
+    });
   };
   setRuntime({
     paths,
@@ -732,6 +803,12 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
   ctx.effect(() => {
     return () => {
       presetDisposed = true;
+      // v2.4.0: drop the engine-room person-tool hook with the plugin (the
+      // orchestrator re-attaches on the next agent acquisition). R3: the
+      // fallback guard resets too, so a reload re-registers instead of
+      // silently never doing it again.
+      detachEngineRoomPersonTools();
+      personFallbackRegistered = false;
       const undoPreset = presetDisposer;
       presetDisposer = undefined;
       if (typeof undoPreset === 'function') {
