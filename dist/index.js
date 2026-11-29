@@ -1388,6 +1388,27 @@ function buildNotepadTool(guard, file, gate = {}) {
   };
 }
 
+// src/profile/fallback-guard.ts
+function createPersonFallbackGuard(deps) {
+  let registered = false;
+  return {
+    register(why) {
+      if (registered) {
+        try {
+          deps.audit({ event: "person_tool_fallback_already", reason: why });
+        } catch {
+        }
+        return;
+      }
+      registered = true;
+      deps.performRegister(why);
+    },
+    reset() {
+      registered = false;
+    }
+  };
+}
+
 // src/excerpt/tool.ts
 var MAX_TEXT2 = 300;
 var LIST_LIMIT = 10;
@@ -1819,19 +1840,7 @@ function apply(ctx, config = {}) {
     extraTools: (config.extraTools ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     presetRegistration: () => presetRegistration ?? Promise.resolve()
   };
-  let personFallbackRegistered = false;
-  deps.personToolsFallback = (why) => {
-    if (personFallbackRegistered) {
-      try {
-        appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), {
-          event: "person_tool_fallback_already",
-          reason: why
-        });
-      } catch {
-      }
-      return;
-    }
-    personFallbackRegistered = true;
+  const performPersonFallbackRegister = (why) => {
     ctx.inject(["tools"], (scoped) => {
       const audit = (entry) => {
         try {
@@ -1873,6 +1882,15 @@ function apply(ctx, config = {}) {
         audit({ event: "person_tool_register_failed", error: String(e).slice(0, 160) });
       }
     });
+  };
+  const personFallback = createPersonFallbackGuard({
+    audit: (entry) => {
+      appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), entry);
+    },
+    performRegister: performPersonFallbackRegister
+  });
+  deps.personToolsFallback = (why) => {
+    personFallback.register(why);
   };
   setRuntime({
     paths,
@@ -2191,7 +2209,7 @@ function apply(ctx, config = {}) {
     return () => {
       presetDisposed = true;
       detachEngineRoomPersonTools();
-      personFallbackRegistered = false;
+      personFallback.reset();
       const undoPreset = presetDisposer;
       presetDisposer = void 0;
       if (typeof undoPreset === "function") {
