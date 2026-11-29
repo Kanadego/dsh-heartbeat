@@ -1,4 +1,7 @@
 import {
+  SNAPSHOT_ARCHIVE_NAME_RE
+} from "./chunk-ERRPMYKB.js";
+import {
   isEncrypted,
   loadEncryptedText,
   saveEncryptedText
@@ -46,6 +49,7 @@ var MIGRATE_WEEKLY_RE = /^weekly\/[^/\\]+\.json$/;
 function isMigratablePath(rel) {
   if (MIGRATE_FILES.includes(rel)) return true;
   if (MIGRATE_ARCHIVE_RE.test(rel)) return true;
+  if (SNAPSHOT_ARCHIVE_NAME_RE.test(rel)) return true;
   if (MIGRATE_WEEKLY_RE.test(rel)) return true;
   return false;
 }
@@ -66,11 +70,18 @@ function collectJournalArchives(guard, paths) {
     return [];
   }
 }
+function collectSnapshotArchives(guard, paths) {
+  try {
+    return fs.readdirSync(guard.assert(paths.dataDir)).filter((f) => SNAPSHOT_ARCHIVE_NAME_RE.test(f));
+  } catch {
+    return [];
+  }
+}
 function collectMigrationEntries(guard, paths) {
   const entries = [];
   const packed = [];
   const missing = [];
-  const rels = [...MIGRATE_FILES, ...collectJournalArchives(guard, paths), ...collectWeeklyFiles(guard, paths)];
+  const rels = [...MIGRATE_FILES, ...collectJournalArchives(guard, paths), ...collectSnapshotArchives(guard, paths), ...collectWeeklyFiles(guard, paths)];
   for (const rel of rels) {
     const abs = path.join(paths.dataDir, rel);
     let absCanon;
@@ -266,4 +277,4 @@ export {
   decryptContainer,
   applyMigrationEntries
 };
-//# sourceMappingURL=chunk-43Q42HWH.js.map
+//# sourceMappingURL=chunk-AJ5JAQVB.js.map

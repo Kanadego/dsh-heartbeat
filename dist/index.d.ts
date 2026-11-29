@@ -173,6 +173,12 @@ interface OrchestratorDeps {
      * `extraTools`, comma-separated in the composition entry). Only names that
      * actually exist in the global layer are applied. */
     extraTools?: string[];
+    /** v2.4.0: legacy-host fallback for the engine-room person tools, wired by
+     * the plugin entry (index.ts owns `ctx.inject(['tools'])`). Called when
+     * scoped registration on the agent is unavailable (no ToolRuntime, register
+     * threw, or no disposer came back) — the fallback registers globally with a
+     * `when` home-session gate and audits `person_tool_when_unsupported`. */
+    personToolsFallback?: (why: string) => void;
 }
 
 declare const name = "heartbeat";

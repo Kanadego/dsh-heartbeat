@@ -5,60 +5,11 @@ import {
   saveJson,
   writeText
 } from "./chunk-GOLMRQRW.js";
-import {
-  atomicWriteFileSync
-} from "./chunk-66IUDHCY.js";
-
-// src/core/audit-log.ts
-import fs from "fs";
-import path from "path";
-function appendAuditLine(file, event) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const line = JSON.stringify({ ts: event.ts ?? (/* @__PURE__ */ new Date()).toISOString(), ...event });
-    fs.appendFileSync(file, line + "\n", "utf8");
-    return true;
-  } catch (e) {
-    process.stderr.write(`[heartbeat] audit append failed: ${file}: ${String(e)}
-`);
-    return false;
-  }
-}
-function readAuditLines(file) {
-  if (!fs.existsSync(file)) return [];
-  const out = [];
-  const raw = fs.readFileSync(file, "utf8");
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      out.push(JSON.parse(trimmed));
-    } catch {
-      out.push({ ts: "", corrupt: true, raw: trimmed.slice(0, 200) });
-    }
-  }
-  return out;
-}
-function pruneAuditFile(file, maxAgeMs, now = Date.now()) {
-  if (!fs.existsSync(file)) return 0;
-  const lines = readAuditLines(file);
-  const kept = lines.filter((e) => {
-    const ev = e;
-    const ts = Date.parse(ev.ts ?? "");
-    if (!Number.isFinite(ts)) return true;
-    return now - ts <= maxAgeMs;
-  });
-  const removed = lines.length - kept.length;
-  if (removed === 0) return 0;
-  const body = kept.map((e) => JSON.stringify(e)).join("\n");
-  atomicWriteFileSync(file, body ? body + "\n" : "");
-  return removed;
-}
 
 // src/profile/store.ts
-import path3 from "path";
+import path2 from "path";
 import { randomUUID } from "crypto";
-import fs3 from "fs";
+import fs2 from "fs";
 
 // src/profile/types.ts
 var JOURNAL_VERSION = 2;
@@ -78,21 +29,21 @@ function emptyProfile() {
 }
 
 // src/profile/schema.ts
-import fs2 from "fs";
-import path2 from "path";
+import fs from "fs";
+import path from "path";
 function loadProfileSchema(paths) {
-  const userPath = path2.join(paths.settingsDir, "profile-schema.json");
-  const factoryPath = path2.join(paths.configDir, "profile-schema.json");
+  const userPath = path.join(paths.settingsDir, "profile-schema.json");
+  const factoryPath = path.join(paths.configDir, "profile-schema.json");
   const read = (file) => {
     try {
-      const raw = JSON.parse(fs2.readFileSync(file, "utf8"));
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
       if (!raw.partitions) return { error: "partitions missing" };
       return { schema: raw, error: "" };
     } catch (e) {
       return { error: String(e) };
     }
   };
-  const user = fs2.existsSync(userPath) ? read(userPath) : null;
+  const user = fs.existsSync(userPath) ? read(userPath) : null;
   if (user?.schema) return { schema: user.schema, source: "user" };
   const factory = read(factoryPath);
   if (factory.schema) {
@@ -313,75 +264,6 @@ var NoopShape = closed(
   ["op", "why"],
   ["op"]
 );
-function parseObservationRefs(value, label) {
-  if (value === void 0) return [];
-  if (!Array.isArray(value)) throw new ShapeError(`${label}: expected an array of observation ids`);
-  return value.map((v, i) => {
-    if (typeof v !== "string" || !v.trim()) {
-      throw new ShapeError(`${label}[${i}]: expected an observation id like "o1" (refs, timestamps and kinds are code-generated)`);
-    }
-    return v.trim();
-  });
-}
-function parseProposedOp(raw, label) {
-  if (!isPlainObject(raw)) throw new ShapeError(`${label}: expected an object, got ${describe(raw)}`);
-  const tag = raw.op;
-  if (tag === "ADD") {
-    const o = check(AddShape, raw, label);
-    const evidenceRefs = parseObservationRefs(o.evidence, `${label}.evidence`);
-    if (evidenceRefs.length === 0) {
-      throw new ShapeError(`${label}.evidence: ADD needs at least one observation id (axiom 1: no provenance, no memory)`);
-    }
-    return {
-      op: "ADD",
-      partition: o.partition,
-      topic: String(o.topic),
-      subTopic: String(o.subTopic),
-      content: String(o.content),
-      ...o.temporal === void 0 ? {} : { temporal: o.temporal },
-      ...o.confidence === void 0 ? {} : { confidence: Number(o.confidence) },
-      why: typeof o.why === "string" ? o.why : "",
-      evidenceRefs
-    };
-  }
-  if (tag === "UPDATE") {
-    const o = check(UpdateShape, raw, label);
-    const changes = o.changes;
-    const out = {};
-    if (changes.content !== void 0) out.content = String(changes.content);
-    if (changes.confidence !== void 0) out.confidence = Number(changes.confidence);
-    if (out.content === void 0 && out.confidence === void 0) {
-      throw new ShapeError(`${label}.changes: needs content or confidence`);
-    }
-    return { op: "UPDATE", id: String(o.id), changes: out, why: typeof o.why === "string" ? o.why : "" };
-  }
-  if (tag === "INVALIDATE") {
-    const o = check(InvalidateShape, raw, label);
-    return {
-      op: "INVALIDATE",
-      id: String(o.id),
-      why: typeof o.why === "string" ? o.why : "",
-      evidenceRefs: parseObservationRefs(o.evidence, `${label}.evidence`)
-    };
-  }
-  if (tag === "NOOP") {
-    const o = check(NoopShape, raw, label);
-    return { op: "NOOP", why: typeof o.why === "string" ? o.why : "" };
-  }
-  throw new ShapeError(`${label}.op: unknown op ${JSON.stringify(tag)}`);
-}
-function parseProposedOps(list) {
-  const ops = [];
-  const rejected = [];
-  list.forEach((raw, i) => {
-    try {
-      ops.push(parseProposedOp(raw, `op[${i}]`));
-    } catch (e) {
-      rejected.push({ op: raw, reason: e instanceof Error ? e.message : String(e) });
-    }
-  });
-  return { ops, rejected };
-}
 function materializeEvidence(refs, observations, label) {
   const evidence = [];
   for (const ref of refs) {
@@ -414,29 +296,52 @@ function tryParseJournalRecord(value) {
 // src/profile/store.ts
 var DAY_MS = 864e5;
 function profileFilePath(dataDir) {
-  return path3.join(dataDir, "profile.json");
+  return path2.join(dataDir, "profile.json");
 }
 function journalFilePath(dataDir) {
-  return path3.join(dataDir, "profile_journal.jsonl");
+  return path2.join(dataDir, "profile_journal.jsonl");
 }
 var SNAPSHOT_FILE = "profile_snapshot.json";
 var ARCHIVE_PREFIX = "profile_journal.archive-";
+var SNAPSHOT_ARCHIVE_PREFIX = "profile_snapshot.";
+var SNAPSHOT_ARCHIVE_NAME_RE = /^profile_snapshot\.\d+\.json$/;
 function snapshotFilePath(dataDir) {
-  return path3.join(dataDir, SNAPSHOT_FILE);
+  return path2.join(dataDir, SNAPSHOT_FILE);
 }
-function loadSnapshot(guard, dataDir) {
-  const snap = loadJson(guard, snapshotFilePath(dataDir));
+function readSnapshotFile(guard, file) {
+  const snap = loadJson(guard, file);
   if (!snap || snap.version !== 1 || typeof snap.baselineTs !== "string" || !snap.doc?.partitions) return null;
   return snap;
 }
+function loadSnapshot(guard, dataDir) {
+  return readSnapshotFile(guard, snapshotFilePath(dataDir));
+}
+function listSnapshots(guard, dataDir) {
+  const refs = [];
+  const canonical = loadSnapshot(guard, dataDir);
+  if (canonical) {
+    refs.push({ baselineTs: Date.parse(canonical.baselineTs) || 0, path: snapshotFilePath(dataDir) });
+  }
+  try {
+    for (const f of fs2.readdirSync(guard.assert(dataDir))) {
+      if (!SNAPSHOT_ARCHIVE_NAME_RE.test(f)) continue;
+      const ms = Number(f.slice(SNAPSHOT_ARCHIVE_PREFIX.length, -".json".length));
+      if (!Number.isFinite(ms)) continue;
+      refs.push({ baselineTs: ms, path: path2.join(dataDir, f) });
+    }
+  } catch {
+  }
+  refs.sort((a, b) => a.baselineTs - b.baselineTs);
+  return refs;
+}
 function listArchiveFiles(guard, dataDir) {
   try {
-    return fs3.readdirSync(guard.assert(dataDir)).filter((f) => f.startsWith(ARCHIVE_PREFIX) && f.endsWith(".jsonl")).sort();
+    return fs2.readdirSync(guard.assert(dataDir)).filter((f) => f.startsWith(ARCHIVE_PREFIX) && f.endsWith(".jsonl")).sort();
   } catch {
     return [];
   }
 }
-function replayText(doc, text, baselineTs, stats) {
+function replayText(doc, text, baselineTs, stats, untilTs) {
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
@@ -461,6 +366,10 @@ function replayText(doc, text, baselineTs, stats) {
       continue;
     }
     if (baselineTs && rec.ts && String(rec.ts) <= baselineTs) continue;
+    if (untilTs !== void 0 && rec.ts) {
+      const t = Date.parse(String(rec.ts));
+      if (Number.isFinite(t) && t > untilTs) continue;
+    }
     try {
       if (rec.v === JOURNAL_VERSION && rec.entries) {
         for (const entry of rec.entries) upsertEntry(doc, entry);
@@ -498,26 +407,35 @@ function upsertEntry(doc, entry) {
   }
   bucketFor(doc, next.partition).entries.push(next);
 }
-function replayJournal(guard, dataDir) {
-  const snap = loadSnapshot(guard, dataDir);
+function basepointFor(guard, dataDir, untilTs) {
+  const refs = listSnapshots(guard, dataDir);
+  for (let i = refs.length - 1; i >= 0; i--) {
+    const snap = readSnapshotFile(guard, refs[i].path);
+    if (snap && Date.parse(snap.baselineTs) <= untilTs) return snap;
+  }
+  return null;
+}
+function replayJournal(guard, dataDir, opts = {}) {
+  const untilTs = opts.untilTs;
+  const snap = untilTs === void 0 ? loadSnapshot(guard, dataDir) : basepointFor(guard, dataDir, untilTs);
   const doc = snap ? snap.doc : emptyProfile();
   const baselineTs = snap?.baselineTs ?? "";
   const stats = { records: snap?.recordsFolded ?? 0, truncatedTail: 0, badRecords: 0, isLive: false };
   for (const file of listArchiveFiles(guard, dataDir)) {
     try {
-      replayText(doc, fs3.readFileSync(path3.join(dataDir, file), "utf8"), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false });
+      replayText(doc, fs2.readFileSync(path2.join(dataDir, file), "utf8"), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false }, untilTs);
     } catch {
     }
   }
   stats.isLive = true;
-  replayText(doc, readText(guard, journalFilePath(dataDir), ""), baselineTs, stats);
+  replayText(doc, readText(guard, journalFilePath(dataDir), ""), baselineTs, stats, untilTs);
   return { doc, truncatedTail: stats.truncatedTail, records: stats.records, badRecords: stats.badRecords };
 }
 function readJournalTexts(guard, dataDir) {
   const texts = [];
   for (const file of listArchiveFiles(guard, dataDir)) {
     try {
-      texts.push(fs3.readFileSync(path3.join(dataDir, file), "utf8"));
+      texts.push(fs2.readFileSync(path2.join(dataDir, file), "utf8"));
     } catch {
     }
   }
@@ -539,9 +457,9 @@ function parseIso(v) {
 function refExists(guard, dataDir, ref) {
   const base = ref.split("#")[0] ?? "";
   if (!base) return false;
-  const target = path3.join(dataDir, base);
+  const target = path2.join(dataDir, base);
   try {
-    return fs3.existsSync(guard.assert(target));
+    return fs2.existsSync(guard.assert(target));
   } catch {
     return false;
   }
@@ -707,10 +625,10 @@ function persistWithJournal(guard, dataDir, doc, record) {
   const line = JSON.stringify({ ts: (/* @__PURE__ */ new Date()).toISOString(), ...record, v });
   const journal = journalFilePath(dataDir);
   try {
-    fs3.appendFileSync(guard.assert(journal), line + "\n", "utf8");
+    fs2.appendFileSync(guard.assert(journal), line + "\n", "utf8");
   } catch {
-    fs3.mkdirSync(dataDir, { recursive: true });
-    fs3.appendFileSync(guard.assert(journal), line + "\n", "utf8");
+    fs2.mkdirSync(dataDir, { recursive: true });
+    fs2.appendFileSync(guard.assert(journal), line + "\n", "utf8");
   }
 }
 function applyOpPermissive(doc, op, ts) {
@@ -792,25 +710,114 @@ function rebuildProfile(guard, dataDir, opts = {}) {
   if (replayed.truncatedTail > 0) {
     writeText(
       guard,
-      path3.join(dataDir, "logs", "rebuild-report.txt"),
+      path2.join(dataDir, "logs", "rebuild-report.txt"),
       `rebuild truncated ${replayed.truncatedTail} torn line(s) at journal tail; ${replayed.records} records applied
 `
     );
   }
   return { ok: true, truncatedTail: replayed.truncatedTail, records: replayed.records, wrote: true };
 }
+var isNoDiff = (d) => d.added === 0 && d.removed === 0 && d.changed === 0;
+function diffAgainstDisk(nowDoc, atDoc) {
+  const nowIds = /* @__PURE__ */ new Map();
+  const atIds = /* @__PURE__ */ new Map();
+  for (const p of PARTITIONS) {
+    for (const e of nowDoc.partitions[p].entries) nowIds.set(e.id, e.content);
+    for (const e of atDoc.partitions[p].entries) atIds.set(e.id, e.content);
+  }
+  let added = 0;
+  let removed = 0;
+  let changed = 0;
+  for (const [id, content] of nowIds) {
+    if (!atIds.has(id)) added += 1;
+    else if (atIds.get(id) !== content) changed += 1;
+  }
+  for (const id of atIds.keys()) {
+    if (!nowIds.has(id)) removed += 1;
+  }
+  return { entriesNow: nowIds.size, entriesAt: atIds.size, added, removed, changed };
+}
+function maxRecordTsAtMost(guard, dataDir, bound) {
+  let max = 0;
+  for (const text of readJournalTexts(guard, dataDir)) {
+    for (const line of text.split("\n")) {
+      const s = line.trim();
+      if (!s) continue;
+      let ts = "";
+      try {
+        ts = String(JSON.parse(s).ts ?? "");
+      } catch {
+        continue;
+      }
+      if (!ts) continue;
+      const t = Date.parse(ts);
+      if (Number.isFinite(t) && t <= bound && t > max) max = t;
+    }
+  }
+  return max;
+}
+function restoreAt(guard, dataDir, iso, opts = {}) {
+  const tMs = Date.parse(iso);
+  if (!Number.isFinite(tMs)) throw new Error(`restore: invalid ISO timestamp: ${iso}`);
+  const newest = maxRecordTsAtMost(guard, dataDir, Number.MAX_SAFE_INTEGER);
+  const toNow = newest > 0 && tMs >= newest;
+  const disk = loadProfile(guard, profileFilePath(dataDir));
+  let target;
+  let diff;
+  if (toNow) {
+    target = replayJournal(guard, dataDir, { untilTs: newest }).doc;
+    diff = diffAgainstDisk(disk, target);
+    if (isNoDiff(diff)) {
+      return { restoredTo: newest, backupPath: "", wrote: false, toNow, diff };
+    }
+  } else {
+    target = replayJournal(guard, dataDir, { untilTs: tMs }).doc;
+    diff = diffAgainstDisk(disk, target);
+  }
+  const report = {
+    restoredTo: maxRecordTsAtMost(guard, dataDir, tMs),
+    backupPath: "",
+    wrote: false,
+    toNow,
+    diff
+  };
+  if (opts.dryRun) return report;
+  const profileAbs = profileFilePath(dataDir);
+  let backupPath = "";
+  if (fs2.existsSync(guard.assert(profileAbs))) {
+    const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    let candidate = path2.join(dataDir, `profile.json.before-restore-${stamp}`);
+    let n = 1;
+    while (fs2.existsSync(guard.assert(candidate))) {
+      candidate = path2.join(dataDir, `profile.json.before-restore-${stamp}-${n}`);
+      n += 1;
+    }
+    writeText(guard, candidate, fs2.readFileSync(guard.assert(profileAbs), "utf8"));
+    backupPath = candidate;
+  }
+  saveJson(guard, profileAbs, target);
+  report.backupPath = backupPath;
+  report.wrote = true;
+  return report;
+}
 var WIPE_FILES = ["profile.json", "profile_inbox.jsonl", "profile_journal.jsonl", SNAPSHOT_FILE];
 var WIPE_PATTERNS = [
   /^profile_journal\.archive-/,
+  // v2.4.0: the dated snapshot archives (profile/snapshot.ts) are restore
+  // basepoints — a wipe that left them behind let `profile restore` regrow the
+  // memory (the HB-21 hole, second time around). Same for the pre-restore
+  // backups restoreAt writes. Keep in sync with SNAPSHOT_ARCHIVE_NAME_RE above.
+  /^profile_snapshot\.\d+\.json$/,
+  /^profile\.json\.before-restore-\d{14}(-\d+)?$/,
   /\.bak-migrate-\d{14}$/,
   /\.incoming-\d{14}$/
 ];
 function wipeProfile(guard, dataDir) {
   const removed = [];
   for (const f of WIPE_FILES) {
-    const abs = guard.assert(path3.join(dataDir, f));
-    if (fs3.existsSync(abs)) {
-      fs3.rmSync(abs, { force: true });
+    const abs = guard.assert(path2.join(dataDir, f));
+    if (fs2.existsSync(abs)) {
+      fs2.rmSync(abs, { force: true });
       removed.push(f);
     }
   }
@@ -823,7 +830,7 @@ function wipeProfile(guard, dataDir) {
     }
     for (const rel of rels) {
       try {
-        fs3.rmSync(guard.assert(path3.join(dataDir, rel)), { force: true });
+        fs2.rmSync(guard.assert(path2.join(dataDir, rel)), { force: true });
         removed.push(rel);
       } catch {
       }
@@ -833,16 +840,18 @@ function wipeProfile(guard, dataDir) {
 }
 
 export {
-  appendAuditLine,
-  readAuditLines,
-  pruneAuditFile,
+  PARTITIONS,
   loadProfileSchema,
-  parseProposedOps,
   materializeEvidence,
   profileFilePath,
   journalFilePath,
+  SNAPSHOT_FILE,
   ARCHIVE_PREFIX,
+  SNAPSHOT_ARCHIVE_PREFIX,
+  SNAPSHOT_ARCHIVE_NAME_RE,
   snapshotFilePath,
+  readSnapshotFile,
+  listSnapshots,
   replayJournal,
   readJournalTexts,
   loadProfile,
@@ -851,6 +860,7 @@ export {
   persistWithJournal,
   verifyProfile,
   rebuildProfile,
+  restoreAt,
   wipeProfile
 };
-//# sourceMappingURL=chunk-K47VV6IQ.js.map
+//# sourceMappingURL=chunk-ERRPMYKB.js.map

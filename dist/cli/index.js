@@ -3,7 +3,7 @@ import {
   collectMigrationEntries,
   decryptContainer,
   encryptContainer
-} from "../chunk-43Q42HWH.js";
+} from "../chunk-AJ5JAQVB.js";
 import {
   BUNDLED_PRESET_ID,
   EXCERPT_HEADER,
@@ -13,57 +13,58 @@ import {
   describeInstall,
   excerptFilePath,
   installBundledPreset,
-  loadPolicy,
   presetStatus,
   readExcerpts,
   removeExcerpt
-} from "../chunk-KGOC6EX4.js";
+} from "../chunk-L54R23O2.js";
 import {
   CORRECTIONS_DONE_HEADER,
   CORRECTIONS_HEADER,
   LEDGER_DONE_HEADER,
+  activeSeeds,
+  addSeed,
   adviseWander,
   appendEntry,
+  archiveSeedById,
+  archivedSeeds,
   browseStatus,
   completeWander,
   correctionsDoneFilePath,
   correctionsFilePath,
   ensureRegistered,
+  gcPool,
   ledgerDoneFilePath,
   ledgerFilePath,
   listWeeklyReports,
   loadInterests,
-  localDayKey,
+  loadPool,
   markDone,
   readLedger,
   readWeeklyReport,
   scanPending,
   seedBookFile,
+  seedsFilePath,
   sendNewMessageHint,
+  surfaceSeed,
   weeklyDirPath
-} from "../chunk-HSTGRQLP.js";
+} from "../chunk-MHRAPKES.js";
 import {
   openPath
 } from "../chunk-OCBE2AKW.js";
 import {
-  activeSeeds,
-  addSeed,
-  archiveSeedById,
-  archivedSeeds,
-  gcPool,
-  loadPool,
-  seedsFilePath,
-  surfaceSeed
-} from "../chunk-QOLKUYQ3.js";
-import {
   appendAuditLine,
+  loadPolicy,
+  localDayKey,
+  pruneAuditFile
+} from "../chunk-CRRN6UD3.js";
+import {
+  SNAPSHOT_ARCHIVE_NAME_RE,
   loadProfile,
   profileFilePath,
-  pruneAuditFile,
   rebuildProfile,
   verifyProfile,
   wipeProfile
-} from "../chunk-K47VV6IQ.js";
+} from "../chunk-ERRPMYKB.js";
 import {
   containerKind,
   dshHomeDir,
@@ -121,6 +122,15 @@ var BURN_LIST = [
   // above — the persona report log records WHAT SHE SAID (spoken / seed_ids /
   // profile_ids / reason), so a burn that skips it is a burn that lies.
   { file: "profile_snapshot.json", note: "\u753B\u50CF\u5FEB\u7167\uFF08journal \u8F6E\u8F6C\u57FA\u7EBF\uFF09" },
+  // v2.4.0: dated snapshot archives (profile restore 的还原点) each hold one
+  // fold's full doc — same memory as the canonical file above, so a burn that
+  // skipped them would leave the profile restorable. The regex (not a prefix)
+  // so the canonical `profile_snapshot.json` is only matched by its own row.
+  { match: SNAPSHOT_ARCHIVE_NAME_RE, note: "\u753B\u50CF\u5FEB\u7167\u5F52\u6863\uFF08\u6BCF\u65E5\u8FD8\u539F\u70B9\uFF0Cprofile_snapshot.<ts>.json\uFF09" },
+  // v2.4.0: `profile restore` backs the current view up before overwriting
+  // (profile.json.before-restore-<ts>) — a full copy of the pre-restore
+  // memory, so it burns with the rest (same reasoning as .bak-migrate above).
+  { match: /^profile\.json\.before-restore-\d{14}(-\d+)?$/, note: "\u753B\u50CF\u6062\u590D\u524D\u5907\u4EFD\uFF08profile restore \u4EA7\u7269\uFF09" },
   { file: "cursors.json", note: "\u89C2\u5BDF\u6E38\u6807\uFF08\u4F1A\u8BDD\u4E8B\u4EF6\u4F4D\u70B9\uFF09" },
   { file: "seed_report.jsonl", note: "\u6295\u9012\u62A5\u8D26\u65E5\u5FD7\uFF08\u52A0\u5BC6\uFF09" },
   { file: "preference.json", note: "\u8BDD\u9898\u504F\u597D\u7EDF\u8BA1" },
@@ -281,6 +291,9 @@ function usage() {
     "  profile verify                    journal replay vs disk (report only)",
     "  profile rebuild [--check]         rebuild materialized view from journal",
     "  profile snapshot [--force]        fold the journal into a snapshot + archive shard",
+    "  profile snapshots [--days n]      list restore points (snapshot archives)",
+    "  profile restore --at <ISO>        restore the profile view to a past instant [--dry-run]",
+    "  profile log --id <entryId>        print the journal history of one entry",
     "  profile wipe                      wipe profile data (asks --yes)",
     "  weekly list                       list generated weekly reports",
     "  weekly show [file]                print a report (default: newest)",
@@ -652,7 +665,7 @@ async function verbNotify(c) {
   }
 }
 async function verbProfile(c) {
-  const { guard, paths, sub, rest } = c;
+  const { guard, paths, policy, sub, rest } = c;
   const doc = loadProfile(guard, profileFilePath(paths.dataDir));
   const all = rest.includes("--all");
   switch (sub) {
@@ -703,7 +716,7 @@ async function verbProfile(c) {
       return 0;
     }
     case "snapshot": {
-      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-6DFNGXTR.js");
+      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-J6LKNY57.js");
       const { needed, lines } = snapshotDue(guard, paths.dataDir);
       console.log(`journal ${lines} \u6761\uFF08\u9608\u503C ${SNAPSHOT_THRESHOLD}\uFF09`);
       if (!needed && !rest.includes("--force")) {
@@ -717,6 +730,130 @@ async function verbProfile(c) {
       }
       console.log(`\u5DF2\u6298\u53E0 ${report.folded} \u6761 \u2192 \u5FEB\u7167\uFF08baseline ${report.baselineTs}\uFF09\uFF0C\u5F52\u6863 ${report.archiveFile}\uFF0Clive journal \u5DF2\u6E05\u7A7A\u3002`);
       console.log("verify/rebuild \u81EA\u52A8\u4ECE\u5FEB\u7167\u57FA\u70B9\u91CD\u653E\uFF0C\u65E0\u9700\u989D\u5916\u64CD\u4F5C\u3002");
+      return 0;
+    }
+    case "snapshots": {
+      const { listSnapshots, readSnapshotFile } = await import("../store-HM6ZMFKS.js");
+      const { resolveRetentionDays } = await import("../snapshot-J6LKNY57.js");
+      const days = Number(flag(rest, "--days")) || resolveRetentionDays(guard, paths.dataDir);
+      if (!(days > 0)) {
+        console.error("--days must be a positive number");
+        return 1;
+      }
+      const cutoff = Date.now() - days * 864e5;
+      const refs = listSnapshots(guard, paths.dataDir).filter((r) => r.baselineTs >= cutoff);
+      if (refs.length === 0) {
+        console.log(`(${days} \u5929\u5185\u6CA1\u6709\u8FD8\u539F\u70B9\uFF1B\u6298\u53E0\u4E00\u6B21\u753B\u50CF\u5FEB\u7167\u5373\u53EF\u751F\u6210\uFF0C\u89C1 profile snapshot\uFF09`);
+        return 0;
+      }
+      for (const ref of refs) {
+        const snap = readSnapshotFile(guard, ref.path);
+        const entries = snap ? Object.values(snap.doc.partitions).reduce((n, b) => n + b.entries.length, 0) : null;
+        const at = new Date(ref.baselineTs);
+        console.log(`${at.toISOString()}  \u6761\u76EE ${entries ?? "?"}  ${ref.path}`);
+      }
+      return 0;
+    }
+    case "restore": {
+      const { restoreAt } = await import("../store-HM6ZMFKS.js");
+      const at = flag(rest, "--at");
+      if (!at) {
+        console.error("usage: profile restore --at <ISO> [--dry-run]");
+        return 1;
+      }
+      if (!Number.isFinite(Date.parse(at))) {
+        console.error(`invalid --at timestamp: ${at}`);
+        return 1;
+      }
+      const dry = rest.includes("--dry-run");
+      let r;
+      try {
+        r = restoreAt(guard, paths.dataDir, at, { dryRun: dry });
+      } catch (e) {
+        console.error(String(e instanceof Error ? e.message : e));
+        return 1;
+      }
+      const atIso = r.restoredTo > 0 ? new Date(r.restoredTo).toISOString() : String(r.restoredTo);
+      console.log(JSON.stringify({
+        mode: dry ? "dry-run" : "restore",
+        restoredTo: atIso,
+        backupPath: r.backupPath || "(none)",
+        wrote: r.wrote,
+        diff: r.diff
+      }, null, 2));
+      if (!r.wrote && dry) {
+        console.log("\uFF08dry-run\uFF1A\u672A\u5199\u76D8\u3002\u786E\u8BA4\u5DEE\u5F02\u540E\u53BB\u6389 --dry-run \u771F\u8DD1\u3002\uFF09");
+      } else if (!r.wrote) {
+        console.log("\u76EE\u6807\u4E3A\u6700\u65B0\u8BB0\u5F55\u4E14\u753B\u50CF\u5DF2\u4E0E\u4E4B\u4E00\u81F4\u2014\u2014\u5DF2\u662F\u5F53\u524D\u72B6\u6001\uFF0C\u672A\u5199\u76D8\u3002");
+      } else if (r.toNow) {
+        console.log(`\u5DF2\u6062\u590D\u5230\u6700\u65B0\u8BB0\u5F55\uFF08${atIso}\uFF09\uFF1B\u78C1\u76D8\u89C6\u56FE\u6B64\u524D\u843D\u540E\u4E8E journal\uFF0C\u5DF2\u6309\u6700\u65B0\u72B6\u6001\u5199\u56DE${r.backupPath ? `\uFF0C\u6062\u590D\u524D\u89C6\u56FE\u5907\u4EFD\u5728 ${r.backupPath}` : ""}\u3002`);
+        console.log("\u6CE8\u610F\uFF1Ajournal \u4ECD\u662F\u5B8C\u6574\u5386\u53F2\uFF0C\u73B0\u5728 verify \u5E94\u5F53\u4E00\u81F4\uFF1B\u5982\u4ECD\u5F02\u5E38\u53EF\u8DD1 rebuild\u3002");
+      } else if (r.backupPath) {
+        console.log(`\u5DF2\u6062\u590D\u81F3 ${atIso}\uFF1B\u6062\u590D\u524D\u7684\u753B\u50CF\u5907\u4EFD\u5728 ${r.backupPath}`);
+        console.log("\u6CE8\u610F\uFF1Ajournal \u4ECD\u4FDD\u5B58\u5B8C\u6574\u5386\u53F2\uFF0Cverify \u4F1A\u62A5\u544A\u4E0E\u5F53\u524D\u89C6\u56FE\u7684\u5DEE\u5F02\uFF08\u8FD9\u662F\u56DE\u6EDA\u7684\u9884\u671F\u884C\u4E3A\uFF09\uFF1Brebuild \u53EF\u56DE\u5230\u6700\u65B0\u3002");
+      } else {
+        console.log(`\u5DF2\u6062\u590D\u81F3 ${atIso}\uFF08\u6B64\u524D\u6CA1\u6709 profile.json\uFF0C\u672A\u751F\u6210\u6062\u590D\u524D\u5907\u4EFD\uFF09\u3002`);
+        console.log("\u6CE8\u610F\uFF1Ajournal \u4ECD\u4FDD\u5B58\u5B8C\u6574\u5386\u53F2\uFF0Cverify \u4F1A\u62A5\u544A\u4E0E\u5F53\u524D\u89C6\u56FE\u7684\u5DEE\u5F02\uFF08\u8FD9\u662F\u56DE\u6EDA\u7684\u9884\u671F\u884C\u4E3A\uFF09\uFF1Brebuild \u53EF\u56DE\u5230\u6700\u65B0\u3002");
+      }
+      return 0;
+    }
+    case "log": {
+      const id = flag(rest, "--id");
+      if (!id) {
+        console.error("usage: profile log --id <entryId>");
+        return 1;
+      }
+      const { readJournalTexts } = await import("../store-HM6ZMFKS.js");
+      const touches = [];
+      let prevContent = null;
+      let prevValidTo = void 0;
+      for (const text of readJournalTexts(guard, paths.dataDir)) {
+        for (const line of text.split("\n")) {
+          const s = line.trim();
+          if (!s) continue;
+          let rec;
+          try {
+            rec = JSON.parse(s);
+          } catch {
+            continue;
+          }
+          const ts = String(rec.ts ?? "");
+          if (rec.v === 2 && Array.isArray(rec.entries)) {
+            for (const e of rec.entries) {
+              if (e?.id !== id) continue;
+              const entry = e;
+              const content = typeof entry.content === "string" ? entry.content : null;
+              const op = prevValidTo === void 0 ? "ADD" : prevValidTo === null && entry.validTo != null ? "INVALIDATE" : "UPDATE";
+              touches.push({ ts, op, contentChanged: prevContent !== null && content !== prevContent, content });
+              prevContent = content;
+              prevValidTo = entry.validTo ?? null;
+            }
+          } else if (Array.isArray(rec.applied)) {
+            for (const op of rec.applied) {
+              const matches = op?.op === "ADD" ? op.assignedId === id : op?.id === id;
+              if (!matches) continue;
+              const content = op?.op === "ADD" && typeof op.content === "string" ? op.content : op?.op === "UPDATE" && typeof op.changes?.content === "string" ? op.changes.content : prevContent;
+              touches.push({
+                ts,
+                op: String(op?.op ?? "?"),
+                contentChanged: op?.op === "UPDATE" && op.changes?.content !== void 0 && content !== prevContent,
+                content
+              });
+              if (content != null) prevContent = content;
+              if (op?.op === "INVALIDATE") prevValidTo = ts;
+            }
+          }
+        }
+      }
+      if (touches.length === 0) {
+        console.log(`(no history for ${id})`);
+        return 0;
+      }
+      for (const t of touches) {
+        const body = t.content != null ? `  ${t.content.slice(0, 60)}` : "";
+        console.log(`${t.ts}  ${t.op.padEnd(10)}  content ${t.contentChanged ? "changed" : "same"}${body}`);
+      }
+      console.log(`\u5171 ${touches.length} \u6B21\u53D8\u66F4\uFF08\u65F6\u95F4\u5347\u5E8F\uFF1B\u6B63\u6587\u6309 profile list \u7684 60 \u5B57\u622A\u65AD\u53E3\u5F84\u5C55\u793A\uFF09\u3002`);
       return 0;
     }
     default:
@@ -808,7 +945,7 @@ async function verbSessions(c) {
   const root = path2.join(dshHomeDir(), "sessions");
   let found = 0;
   if (fs2.existsSync(root)) {
-    const { homeSessionId } = await import("../orchestrator-OJJM5QSV.js");
+    const { homeSessionId } = await import("../orchestrator-4PJD7QYO.js");
     const own = homeSessionId(guard, paths);
     for (const slug of fs2.readdirSync(root)) {
       for (const id of fs2.readdirSync(path2.join(root, slug))) {
@@ -827,7 +964,7 @@ async function verbBind(c) {
   switch (sub) {
     case "list": {
       const data = loadBindings(guard, paths.settingsDir);
-      const { homeSessionId } = await import("../orchestrator-OJJM5QSV.js");
+      const { homeSessionId } = await import("../orchestrator-4PJD7QYO.js");
       const own = homeSessionId(guard, paths);
       if (own) console.log(`\u5FC3\u8DF3\u6B63\u8EAB: ${own}\uFF08\u51B3\u7B56\u8F6E\u6B21\u53D1\u751F\u5730\uFF1Bbind remove \u5B83 = \u91CD\u7F6E\u6B63\u8EAB\uFF09`);
       for (const b of data.bindings) {
@@ -855,7 +992,7 @@ async function verbBind(c) {
         return 1;
       }
       console.log(removeBinding(guard, paths.settingsDir, id) ? `UNBOUND ${id}` : "NOT_FOUND");
-      const { resetHomeSession } = await import("../orchestrator-OJJM5QSV.js");
+      const { resetHomeSession } = await import("../orchestrator-4PJD7QYO.js");
       if (resetHomeSession(guard, paths, id)) {
         console.log("\u6CE8\u610F\uFF1A\u8FD9\u662F\u5FC3\u8DF3\u6B63\u8EAB\u4F1A\u8BDD\u3002\u5DF2\u91CD\u7F6E\u2014\u2014\u4E0B\u6B21\u5FC3\u8DF3\u5C06\u521B\u5EFA\u65B0\u7684\u6B63\u8EAB\u4F1A\u8BDD\uFF08\u65E7\u4F1A\u8BDD\u4E0D\u518D\u6709\u5FC3\u8DF3\uFF09");
       }
@@ -929,7 +1066,7 @@ async function verbVault(c) {
 async function verbFocus(c) {
   const { sub, rest, decisionLog } = c;
   const { readFocusState, writeFocusState, clearFocusState } = await import("../focus-store-XGTPIVF6.js");
-  const { formatFocusClock } = await import("../orchestrator-OJJM5QSV.js");
+  const { formatFocusClock } = await import("../orchestrator-4PJD7QYO.js");
   const audit = (entry) => {
     try {
       appendAuditLine(decisionLog, entry);

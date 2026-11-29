@@ -5,6 +5,8 @@ import {
   buildSeedReportTool,
   checkDeliverySession,
   clearNote,
+  createProfileTools,
+  detachEngineRoomPersonTools,
   formatFocusClock,
   getFocusUntil,
   getLastBeat,
@@ -26,7 +28,7 @@ import {
   sessionEvents,
   startOrchestrator,
   writeNote
-} from "./chunk-ABFO4QII.js";
+} from "./chunk-RPWQZYNW.js";
 import {
   bilibiliSessionFilePath,
   createBiliLoginService,
@@ -36,37 +38,41 @@ import {
   EXCERPT_HEADER,
   appendExcerpt,
   createPathGuard,
-  deepMerge,
   describeInstall,
   excerptFilePath,
   installBundledPreset,
-  loadPolicy,
   readExcerpts,
   recentExcerpts,
   removeExcerpt,
-  updateUserPolicy,
   userPresetRoot
-} from "./chunk-KGOC6EX4.js";
+} from "./chunk-L54R23O2.js";
 import {
   CORRECTIONS_DONE_HEADER,
   CORRECTIONS_HEADER,
   LEDGER_DONE_HEADER,
   LEDGER_HEADER,
+  activeSeeds,
+  addSeed,
   appendArchiveLines,
   appendEntry,
+  archiveSeedById,
+  archivedSeeds,
   correctionsDoneFilePath,
   correctionsFilePath,
+  deleteSeed,
   ledgerDoneFilePath,
   ledgerFilePath,
   listWeeklyReports,
-  localDayKey,
+  loadPool,
   markDone,
   parseLedgerLine,
   readLedger,
   readWeeklyReport,
+  restoreSeed,
   scanPending,
-  seedBookFile
-} from "./chunk-HSTGRQLP.js";
+  seedBookFile,
+  seedsFilePath
+} from "./chunk-MHRAPKES.js";
 import {
   openPath
 } from "./chunk-OCBE2AKW.js";
@@ -75,16 +81,6 @@ import {
   getRuntime,
   setRuntime
 } from "./chunk-5CVAW5AS.js";
-import {
-  activeSeeds,
-  addSeed,
-  archiveSeedById,
-  archivedSeeds,
-  deleteSeed,
-  loadPool,
-  restoreSeed,
-  seedsFilePath
-} from "./chunk-QOLKUYQ3.js";
 import {
   addBinding,
   loadBindings,
@@ -96,12 +92,17 @@ import {
   writeFocusState
 } from "./chunk-4OQXAHU5.js";
 import "./chunk-IPTNSXOY.js";
-import "./chunk-JIRQ36F7.js";
 import {
   appendAuditLine,
+  deepMerge,
+  loadPolicy,
+  localDayKey,
+  updateUserPolicy
+} from "./chunk-CRRN6UD3.js";
+import {
   loadProfile,
   profileFilePath
-} from "./chunk-K47VV6IQ.js";
+} from "./chunk-ERRPMYKB.js";
 import {
   dshHomeDir,
   initWorkspace,
@@ -949,7 +950,7 @@ function buildEndpoints(deps, isLive) {
     async "migrate.export"(p) {
       const passphrase = String(p.passphrase ?? "");
       if (!passphrase) return err("bad-request", "\u9700\u8981\u8BBE\u7F6E\u53E3\u4EE4");
-      const { collectMigrationEntries, encryptContainer } = await import("./migrate-6HH2ZARV.js");
+      const { collectMigrationEntries, encryptContainer } = await import("./migrate-25F53XIC.js");
       const { entries } = collectMigrationEntries(guard, paths);
       if (entries.length === 0) return err("bad-request", "\u6CA1\u6709\u53EF\u6253\u5305\u7684\u8BB0\u5FC6\u6587\u4EF6\uFF08data/ \u662F\u7A7A\u7684\uFF09");
       const out = path4.join(paths.exportsDir, `heartbeat-memory-${localDayKey()}.hbmig`);
@@ -961,7 +962,7 @@ function buildEndpoints(deps, isLive) {
       const passphrase = String(p.passphrase ?? "");
       const file = String(p.file ?? "");
       if (!passphrase || !file) return err("bad-request", "\u9700\u8981\u5BB9\u5668\u8DEF\u5F84\u4E0E\u53E3\u4EE4");
-      const { decryptContainer, applyMigrationEntries } = await import("./migrate-6HH2ZARV.js");
+      const { decryptContainer, applyMigrationEntries } = await import("./migrate-25F53XIC.js");
       let text;
       try {
         text = fs4.readFileSync(file, "utf8");
@@ -1818,6 +1819,61 @@ function apply(ctx, config = {}) {
     extraTools: (config.extraTools ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     presetRegistration: () => presetRegistration ?? Promise.resolve()
   };
+  let personFallbackRegistered = false;
+  deps.personToolsFallback = (why) => {
+    if (personFallbackRegistered) {
+      try {
+        appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), {
+          event: "person_tool_fallback_already",
+          reason: why
+        });
+      } catch {
+      }
+      return;
+    }
+    personFallbackRegistered = true;
+    ctx.inject(["tools"], (scoped) => {
+      const audit = (entry) => {
+        try {
+          appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), entry);
+        } catch {
+        }
+      };
+      try {
+        const tools = scoped.tools;
+        if (!tools || typeof tools.register !== "function") throw new Error("ToolRuntime.register unavailable on this host");
+        const homeOnly = (context) => context.agent?.session?.id === homeSessionId(guard, paths);
+        const gate = {
+          isHomeSession: (session) => homeOnly({ agent: { session } }),
+          onBlocked: (sessionId) => {
+            try {
+              appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), { event: "person_blocked", sessionId });
+            } catch {
+            }
+          }
+        };
+        const defs = createProfileTools({ guard, dataDir: paths.dataDir, policy, getNow: () => Date.now(), ...gate });
+        let whenUsed = true;
+        for (const def of defs) {
+          const name2 = def.name ?? "person";
+          try {
+            tools.register(def, { when: homeOnly });
+          } catch {
+            whenUsed = false;
+            try {
+              tools.register(def);
+              audit({ event: "person_tool_when_unsupported", tool: name2, reason: why });
+            } catch (e2) {
+              audit({ event: "person_tool_register_failed", tool: name2, error: String(e2).slice(0, 160) });
+            }
+          }
+        }
+        audit({ event: "person_tool_registered", mode: whenUsed ? "global-when" : "global-gate", registered: true, reason: why });
+      } catch (e) {
+        audit({ event: "person_tool_register_failed", error: String(e).slice(0, 160) });
+      }
+    });
+  };
   setRuntime({
     paths,
     guard,
@@ -2134,6 +2190,8 @@ function apply(ctx, config = {}) {
   ctx.effect(() => {
     return () => {
       presetDisposed = true;
+      detachEngineRoomPersonTools();
+      personFallbackRegistered = false;
       const undoPreset = presetDisposer;
       presetDisposer = void 0;
       if (typeof undoPreset === "function") {

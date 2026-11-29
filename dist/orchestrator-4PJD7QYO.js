@@ -1,5 +1,6 @@
 import {
   BeatAbortedError,
+  CONSOLIDATION_TURN_PREFIX,
   DEFAULT_INTERVAL_JITTER_PCT,
   DISPOSE_ABORT_TEXT,
   ENGINE_ROOM_EXTRA_TOOLS,
@@ -10,10 +11,12 @@ import {
   agentLooksAlive,
   agentTurn,
   applyHeartbeatInterval,
+  attachPersonTools,
   beat,
   buildEngineRoomAllowList,
   clampJitterPct,
   classifySilentReason,
+  detachEngineRoomPersonTools,
   focusPendingAt,
   formatFocusClock,
   formatFocusNote,
@@ -48,19 +51,19 @@ import {
   userActiveInBoundSessions,
   waitForVisibleTool,
   withTimeout
-} from "./chunk-ABFO4QII.js";
-import "./chunk-HSTGRQLP.js";
+} from "./chunk-RPWQZYNW.js";
+import "./chunk-MHRAPKES.js";
 import "./chunk-5CVAW5AS.js";
-import "./chunk-QOLKUYQ3.js";
 import "./chunk-77UYDI2A.js";
 import "./chunk-4OQXAHU5.js";
 import "./chunk-IPTNSXOY.js";
-import "./chunk-JIRQ36F7.js";
-import "./chunk-K47VV6IQ.js";
+import "./chunk-CRRN6UD3.js";
+import "./chunk-ERRPMYKB.js";
 import "./chunk-GOLMRQRW.js";
 import "./chunk-66IUDHCY.js";
 export {
   BeatAbortedError,
+  CONSOLIDATION_TURN_PREFIX,
   DEFAULT_INTERVAL_JITTER_PCT,
   DISPOSE_ABORT_TEXT,
   ENGINE_ROOM_EXTRA_TOOLS,
@@ -71,10 +74,12 @@ export {
   agentLooksAlive,
   agentTurn,
   applyHeartbeatInterval,
+  attachPersonTools,
   beat,
   buildEngineRoomAllowList,
   clampJitterPct,
   classifySilentReason,
+  detachEngineRoomPersonTools,
   focusPendingAt,
   formatFocusClock,
   formatFocusNote,
@@ -110,4 +115,4 @@ export {
   waitForVisibleTool,
   withTimeout
 };
-//# sourceMappingURL=orchestrator-OJJM5QSV.js.map
+//# sourceMappingURL=orchestrator-4PJD7QYO.js.map
