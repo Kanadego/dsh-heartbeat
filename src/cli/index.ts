@@ -129,6 +129,9 @@ function usage(): string {
     '  profile verify                    journal replay vs disk (report only)',
     '  profile rebuild [--check]         rebuild materialized view from journal',
     '  profile snapshot [--force]        fold the journal into a snapshot + archive shard',
+    '  profile snapshots [--days n]      list restore points (snapshot archives)',
+    '  profile restore --at <ISO>        restore the profile view to a past instant [--dry-run]',
+    '  profile log --id <entryId>        print the journal history of one entry',
     '  profile wipe                      wipe profile data (asks --yes)',
     '  weekly list                       list generated weekly reports',
     '  weekly show [file]                print a report (default: newest)',
@@ -546,7 +549,7 @@ async function verbNotify(c: CliCtx): Promise<number> {
 }
 
 async function verbProfile(c: CliCtx): Promise<number> {
-  const { guard, paths, sub, rest } = c;
+  const { guard, paths, policy, sub, rest } = c;
   const doc = loadProfile(guard, profileFilePath(paths.dataDir));
   const all = rest.includes('--all');
   switch (sub) {
@@ -616,6 +619,150 @@ async function verbProfile(c: CliCtx): Promise<number> {
       }
       console.log(`已折叠 ${report.folded} 条 → 快照（baseline ${report.baselineTs}），归档 ${report.archiveFile}，live journal 已清空。`);
       console.log('verify/rebuild 自动从快照基点重放，无需额外操作。');
+      return 0;
+    }
+    case 'snapshots': {
+      // Restore points (v2.4.0): canonical + dated snapshot archives, newest
+      // retention window only. Entry counts need one decrypt per file — fine
+      // for a listing humans read.
+      const { listSnapshots, readSnapshotFile } = await import('../profile/store.js');
+      const { resolveRetentionDays } = await import('../profile/snapshot.js');
+      // retention lives in the user policy layer (data/settings/policy.json);
+      // resolveRetentionDays validates + falls back to the module default.
+      const days = Number(flag(rest, '--days')) || resolveRetentionDays(guard, paths.dataDir);
+      if (!(days > 0)) {
+        console.error('--days must be a positive number');
+        return 1;
+      }
+      const cutoff = Date.now() - days * 86_400_000;
+      const refs = listSnapshots(guard, paths.dataDir).filter((r) => r.baselineTs >= cutoff);
+      if (refs.length === 0) {
+        console.log(`(${days} 天内没有还原点；折叠一次画像快照即可生成，见 profile snapshot）`);
+        return 0;
+      }
+      for (const ref of refs) {
+        const snap = readSnapshotFile(guard, ref.path);
+        const entries = snap
+          ? Object.values(snap.doc.partitions).reduce((n, b) => n + b.entries.length, 0)
+          : null;
+        const at = new Date(ref.baselineTs);
+        console.log(`${at.toISOString()}  条目 ${entries ?? '?'}  ${ref.path}`);
+      }
+      return 0;
+    }
+    case 'restore': {
+      const { restoreAt } = await import('../profile/store.js');
+      const at = flag(rest, '--at');
+      if (!at) {
+        console.error('usage: profile restore --at <ISO> [--dry-run]');
+        return 1;
+      }
+      if (!Number.isFinite(Date.parse(at))) {
+        console.error(`invalid --at timestamp: ${at}`);
+        return 1;
+      }
+      const dry = rest.includes('--dry-run');
+      let r;
+      try {
+        r = restoreAt(guard, paths.dataDir, at, { dryRun: dry });
+      } catch (e) {
+        console.error(String(e instanceof Error ? e.message : e));
+        return 1;
+      }
+      const atIso = r.restoredTo > 0 ? new Date(r.restoredTo).toISOString() : String(r.restoredTo);
+      console.log(JSON.stringify({
+        mode: dry ? 'dry-run' : 'restore',
+        restoredTo: atIso,
+        backupPath: r.backupPath || '(none)',
+        wrote: r.wrote,
+        diff: r.diff,
+      }, null, 2));
+      if (!r.wrote && dry) {
+        console.log('（dry-run：未写盘。确认差异后去掉 --dry-run 真跑。）');
+      } else if (!r.wrote) {
+        console.log('目标为最新记录且画像已与之一致——已是当前状态，未写盘。');
+      } else if (r.toNow) {
+        console.log(`已恢复到最新记录（${atIso}）；磁盘视图此前落后于 journal，已按最新状态写回${r.backupPath ? `，恢复前视图备份在 ${r.backupPath}` : ''}。`);
+        console.log('注意：journal 仍是完整历史，现在 verify 应当一致；如仍异常可跑 rebuild。');
+      } else if (r.backupPath) {
+        console.log(`已恢复至 ${atIso}；恢复前的画像备份在 ${r.backupPath}`);
+        console.log('注意：journal 仍保存完整历史，verify 会报告与当前视图的差异（这是回滚的预期行为）；rebuild 可回到最新。');
+      } else {
+        console.log(`已恢复至 ${atIso}（此前没有 profile.json，未生成恢复前备份）。`);
+        console.log('注意：journal 仍保存完整历史，verify 会报告与当前视图的差异（这是回滚的预期行为）；rebuild 可回到最新。');
+      }
+      return 0;
+    }
+    case 'log': {
+      // One entry's journal history (v2.4.0): archives first, then live —
+      // readJournalTexts is already chronological. Content follows the same
+      // privacy口径 as `profile list` (60-char excerpt, never full text).
+      const id = flag(rest, '--id');
+      if (!id) {
+        console.error('usage: profile log --id <entryId>');
+        return 1;
+      }
+      const { readJournalTexts } = await import('../profile/store.js');
+      type Touched = { ts: string; op: string; contentChanged: boolean; content: string | null };
+      const touches: Touched[] = [];
+      let prevContent: string | null = null;
+      let prevValidTo: string | null | undefined = undefined;
+      for (const text of readJournalTexts(guard, paths.dataDir)) {
+        for (const line of text.split('\n')) {
+          const s = line.trim();
+          if (!s) continue;
+          let rec;
+          try {
+            rec = JSON.parse(s) as { ts?: string; v?: number; entries?: { id?: string }[]; applied?: { op?: string; id?: string; assignedId?: string; changes?: { content?: string } }[] };
+          } catch {
+            continue;
+          }
+          const ts = String(rec.ts ?? '');
+          if (rec.v === 2 && Array.isArray(rec.entries)) {
+            for (const e of rec.entries) {
+              if (e?.id !== id) continue;
+              const entry = e as { id: string; content?: string; validTo?: string | null };
+              const content = typeof entry.content === 'string' ? entry.content : null;
+              const op = prevValidTo === undefined
+                ? 'ADD'
+                : prevValidTo === null && entry.validTo != null
+                  ? 'INVALIDATE'
+                  : 'UPDATE';
+              touches.push({ ts, op, contentChanged: prevContent !== null && content !== prevContent, content });
+              prevContent = content;
+              prevValidTo = entry.validTo ?? null;
+            }
+          } else if (Array.isArray(rec.applied)) {
+            for (const op of rec.applied) {
+              const matches = op?.op === 'ADD' ? op.assignedId === id : op?.id === id;
+              if (!matches) continue;
+              const content: string | null =
+                op?.op === 'ADD' && typeof (op as { content?: unknown }).content === 'string'
+                ? (op as { content: string }).content
+                : op?.op === 'UPDATE' && typeof op.changes?.content === 'string'
+                  ? op.changes.content
+                  : prevContent;
+              touches.push({
+                ts,
+                op: String(op?.op ?? '?'),
+                contentChanged: op?.op === 'UPDATE' && op.changes?.content !== undefined && content !== prevContent,
+                content,
+              });
+              if (content != null) prevContent = content;
+              if (op?.op === 'INVALIDATE') prevValidTo = ts;
+            }
+          }
+        }
+      }
+      if (touches.length === 0) {
+        console.log(`(no history for ${id})`);
+        return 0;
+      }
+      for (const t of touches) {
+        const body = t.content != null ? `  ${t.content.slice(0, 60)}` : '';
+        console.log(`${t.ts}  ${t.op.padEnd(10)}  content ${t.contentChanged ? 'changed' : 'same'}${body}`);
+      }
+      console.log(`共 ${touches.length} 次变更（时间升序；正文按 profile list 的 60 字截断口径展示）。`);
       return 0;
     }
     default:

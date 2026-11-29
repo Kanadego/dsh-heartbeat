@@ -20,6 +20,9 @@ import {
 import type { PathGuard } from '../core/path-guard.js';
 import type { WorkspacePaths } from '../core/paths.js';
 import { isEncrypted, loadEncryptedText, saveEncryptedText } from './vault.js';
+// v2.4.0: dated snapshot archives travel with the memory (each is one fold's
+// full doc — leaving them out moves a user and drops every restore point).
+import { SNAPSHOT_ARCHIVE_NAME_RE } from '../profile/snapshot.js';
 
 export const MIGRATE_MAGIC = 'HBMIG1';
 export const MIGRATE_VERSION = 1;
@@ -71,6 +74,7 @@ const MIGRATE_WEEKLY_RE = /^weekly\/[^/\\]+\.json$/;
 export function isMigratablePath(rel: string): boolean {
   if (MIGRATE_FILES.includes(rel)) return true;
   if (MIGRATE_ARCHIVE_RE.test(rel)) return true;
+  if (SNAPSHOT_ARCHIVE_NAME_RE.test(rel)) return true; // v2.4.0: dated snapshot archives
   if (MIGRATE_WEEKLY_RE.test(rel)) return true;
   return false;
 }
@@ -112,13 +116,23 @@ function collectJournalArchives(guard: PathGuard, paths: WorkspacePaths): string
   }
 }
 
+/** Dated snapshot archives (v2.4.0 restore points) travel with the memory too. */
+function collectSnapshotArchives(guard: PathGuard, paths: WorkspacePaths): string[] {
+  try {
+    return fs.readdirSync(guard.assert(paths.dataDir))
+      .filter((f) => SNAPSHOT_ARCHIVE_NAME_RE.test(f));
+  } catch {
+    return [];
+  }
+}
+
 /** Read every migration file. A DPAPI file that fails to decrypt aborts the
  * export — a silent half-memory container would be worse than a loud error. */
 export function collectMigrationEntries(guard: PathGuard, paths: WorkspacePaths): { entries: MigrateEntry[]; progress: MigrateProgress } {
   const entries: MigrateEntry[] = [];
   const packed: string[] = [];
   const missing: string[] = [];
-  const rels = [...MIGRATE_FILES, ...collectJournalArchives(guard, paths), ...collectWeeklyFiles(guard, paths)];
+  const rels = [...MIGRATE_FILES, ...collectJournalArchives(guard, paths), ...collectSnapshotArchives(guard, paths), ...collectWeeklyFiles(guard, paths)];
   for (const rel of rels) {
     const abs = path.join(paths.dataDir, rel);
     let absCanon: string;

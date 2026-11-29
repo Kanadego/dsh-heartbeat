@@ -48,6 +48,15 @@ export function journalFilePath(dataDir: string): string {
 export const SNAPSHOT_FILE = 'profile_snapshot.json';
 export const ARCHIVE_PREFIX = 'profile_journal.archive-';
 
+// ── snapshot versioning (v2.4.0, dev plan §二3) ────────────────────────────
+// Each fold now also keeps a dated archive `profile_snapshot.<baselineTs>.json`
+// (epoch-ms name, written by profile/snapshot.ts) so restore points survive
+// later folds. Defined here because store owns the snapshot format; re-exported
+// by profile/snapshot.ts for the vault layers (burn/migrate). MUST stay in sync
+// with the name snapshot.ts writes.
+export const SNAPSHOT_ARCHIVE_PREFIX = 'profile_snapshot.';
+export const SNAPSHOT_ARCHIVE_NAME_RE = /^profile_snapshot\.\d+\.json$/;
+
 export interface ProfileSnapshot {
   version: 1;
   /** ts of the LAST journal record folded into `doc`. */
@@ -60,10 +69,46 @@ export function snapshotFilePath(dataDir: string): string {
   return path.join(dataDir, SNAPSHOT_FILE);
 }
 
-function loadSnapshot(guard: PathGuard, dataDir: string): ProfileSnapshot | null {
-  const snap = loadJson<ProfileSnapshot>(guard, snapshotFilePath(dataDir));
+/** Load + validate a snapshot document (canonical or dated archive). Null when
+ *  absent or malformed — every caller treats that as "no snapshot". */
+export function readSnapshotFile(guard: PathGuard, file: string): ProfileSnapshot | null {
+  const snap = loadJson<ProfileSnapshot>(guard, file);
   if (!snap || snap.version !== 1 || typeof snap.baselineTs !== 'string' || !snap.doc?.partitions) return null;
   return snap;
+}
+
+function loadSnapshot(guard: PathGuard, dataDir: string): ProfileSnapshot | null {
+  return readSnapshotFile(guard, snapshotFilePath(dataDir));
+}
+
+/** Every restore point on disk: the canonical snapshot plus the dated archive
+ *  copies, ascending by baseline (v2.4.0 restore). Archives are listed by name
+ *  (the epoch-ms is the filename — content is only decrypted when actually
+ *  used as a basepoint). Ties sort the archive before the canonical file; same
+ *  state either way. */
+export interface SnapshotRef {
+  /** Snapshot baseline as epoch ms. */
+  baselineTs: number;
+  /** Absolute path of the snapshot file. */
+  path: string;
+}
+
+export function listSnapshots(guard: PathGuard, dataDir: string): SnapshotRef[] {
+  const refs: SnapshotRef[] = [];
+  const canonical = loadSnapshot(guard, dataDir);
+  if (canonical) {
+    refs.push({ baselineTs: Date.parse(canonical.baselineTs) || 0, path: snapshotFilePath(dataDir) });
+  }
+  try {
+    for (const f of fs.readdirSync(guard.assert(dataDir))) {
+      if (!SNAPSHOT_ARCHIVE_NAME_RE.test(f)) continue;
+      const ms = Number(f.slice(SNAPSHOT_ARCHIVE_PREFIX.length, -'.json'.length));
+      if (!Number.isFinite(ms)) continue;
+      refs.push({ baselineTs: ms, path: path.join(dataDir, f) });
+    }
+  } catch { /* no dataDir listing: no archives */ }
+  refs.sort((a, b) => a.baselineTs - b.baselineTs);
+  return refs;
 }
 
 function listArchiveFiles(guard: PathGuard, dataDir: string): string[] {
@@ -76,12 +121,15 @@ function listArchiveFiles(guard: PathGuard, dataDir: string): string[] {
   }
 }
 
-/** Replay one JSONL text into `doc`, skipping records at/before the baseline. */
+/** Replay one JSONL text into `doc`, skipping records at/before the baseline.
+ *  `untilTs` (v2.4.0 restore) additionally drops records NEWER than the bound —
+ *  undefined keeps the historical behaviour byte-for-byte. */
 function replayText(
   doc: ProfileDoc,
   text: string,
   baselineTs: string,
   stats: { records: number; truncatedTail: number; badRecords: number; isLive: boolean },
+  untilTs?: number,
 ): void {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
@@ -112,6 +160,13 @@ function replayText(
     // Baseline skip: only records CARRYING a ts can be proven folded. A
     // ts-less record is always applied (applyOpPermissive tolerates it).
     if (baselineTs && rec.ts && String(rec.ts) <= baselineTs) continue;
+    // untilTs bound: a record with a usable ts beyond the restore target is not
+    // part of the as-of state. Ts-less records stay applied — same policy as
+    // the baseline skip above.
+    if (untilTs !== undefined && rec.ts) {
+      const t = Date.parse(String(rec.ts));
+      if (Number.isFinite(t) && t > untilTs) continue;
+    }
     try {
       if (rec.v === JOURNAL_VERSION && rec.entries) {
         // v2 (③A): the record carries each touched entry's FULL final state,
@@ -156,9 +211,30 @@ function upsertEntry(doc: ProfileDoc, entry: ProfileEntry): void {
   bucketFor(doc, next.partition).entries.push(next);
 }
 
-/** Full replay: snapshot basepoint + archive shards + live journal. */
-export function replayJournal(guard: PathGuard, dataDir: string): ReplayResult {
-  const snap = loadSnapshot(guard, dataDir);
+export interface ReplayOptions {
+  /** Upper time bound (epoch ms): only records with `ts <= untilTs` are
+   *  applied. Omit for the historical full replay — the result is unchanged. */
+  untilTs?: number;
+}
+
+/** Latest snapshot whose baseline is at or before `untilTs` (content-validated,
+ *  newest first). Null when none qualifies or none parses. */
+function basepointFor(guard: PathGuard, dataDir: string, untilTs: number): ProfileSnapshot | null {
+  const refs = listSnapshots(guard, dataDir);
+  for (let i = refs.length - 1; i >= 0; i--) {
+    const snap = readSnapshotFile(guard, refs[i]!.path);
+    if (snap && Date.parse(snap.baselineTs) <= untilTs) return snap;
+  }
+  return null;
+}
+
+/** Full replay: snapshot basepoint + archive shards + live journal. With
+ *  `opts.untilTs` (v2.4.0 restore) it is an as-of replay: the basepoint is the
+ *  latest snapshot at or before the bound, and only records `ts <= untilTs`
+ *  are applied on top. */
+export function replayJournal(guard: PathGuard, dataDir: string, opts: ReplayOptions = {}): ReplayResult {
+  const untilTs = opts.untilTs;
+  const snap = untilTs === undefined ? loadSnapshot(guard, dataDir) : basepointFor(guard, dataDir, untilTs);
   const doc = snap ? snap.doc : emptyProfile();
   const baselineTs = snap?.baselineTs ?? '';
   const stats = { records: snap?.recordsFolded ?? 0, truncatedTail: 0, badRecords: 0, isLive: false };
@@ -166,11 +242,11 @@ export function replayJournal(guard: PathGuard, dataDir: string): ReplayResult {
     try {
       // shard record counts are not reported (the snapshot already folded
       // them); only the live journal's torn tail is meaningful.
-      replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false });
+      replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false }, untilTs);
     } catch { /* unreadable shard: skip */ }
   }
   stats.isLive = true;
-  replayText(doc, readText(guard, journalFilePath(dataDir), ''), baselineTs, stats);
+  replayText(doc, readText(guard, journalFilePath(dataDir), ''), baselineTs, stats, untilTs);
   return { doc, truncatedTail: stats.truncatedTail, records: stats.records, badRecords: stats.badRecords };
 }
 
@@ -552,6 +628,146 @@ export function rebuildProfile(
   return { ok: true, truncatedTail: replayed.truncatedTail, records: replayed.records, wrote: true };
 }
 
+// ── point-in-time restore (v2.4.0, dev plan §二3 / §四9-11) ────────────────
+// The journal already IS the version chain: every record carries each touched
+// entry's full final state, and each fold leaves a dated snapshot behind. So a
+// restore is just a replay with an upper time bound over the newest basepoint
+// at or before the target — no change-log layer, no new interpreter (the same
+// replayText/upsert machinery does the work).
+//
+// The journal stays the authority: a restore rewrites only the materialized
+// view (profile.json), never the journal — so `profile verify` will report a
+// divergence afterwards until the next rebuild back to now. That is the
+// feature, not a bug: profile.json holds the as-of state, the journal still
+// holds everything.
+
+export interface RestoreDiff {
+  entriesNow: number;
+  entriesAt: number;
+  /** ids on disk now but absent at the target instant. */
+  added: number;
+  /** ids at the target instant but absent now (forgotten since). */
+  removed: number;
+  /** present in both but content differs. */
+  changed: number;
+}
+
+export interface RestoreReport {
+  restoredTo: number;
+  /** Absolute path of the pre-restore backup; '' when none was written
+   *  (dry-run, genuine no-op, or no profile.json yet). */
+  backupPath: string;
+  wrote: boolean;
+  /** True when the target instant is at/after the newest record ("restore to
+   *  now") — the as-of state is the full replay state. */
+  toNow: boolean;
+  /** Disk view vs as-of view (informational; always computed). */
+  diff: RestoreDiff;
+}
+
+const isNoDiff = (d: RestoreDiff): boolean => d.added === 0 && d.removed === 0 && d.changed === 0;
+
+/** Disk view vs as-of view, compared by entry id / content. */
+function diffAgainstDisk(nowDoc: ProfileDoc, atDoc: ProfileDoc): RestoreDiff {
+  const nowIds = new Map<string, string>();
+  const atIds = new Map<string, string>();
+  for (const p of PARTITIONS) {
+    for (const e of nowDoc.partitions[p]!.entries) nowIds.set(e.id, e.content);
+    for (const e of atDoc.partitions[p]!.entries) atIds.set(e.id, e.content);
+  }
+  let added = 0;
+  let removed = 0;
+  let changed = 0;
+  for (const [id, content] of nowIds) {
+    if (!atIds.has(id)) added += 1;
+    else if (atIds.get(id) !== content) changed += 1;
+  }
+  for (const id of atIds.keys()) {
+    if (!nowIds.has(id)) removed += 1;
+  }
+  return { entriesNow: nowIds.size, entriesAt: atIds.size, added, removed, changed };
+}
+
+/** ts (epoch ms) of the newest journal record with `ts <= bound`, 0 when none. */
+function maxRecordTsAtMost(guard: PathGuard, dataDir: string, bound: number): number {
+  let max = 0;
+  for (const text of readJournalTexts(guard, dataDir)) {
+    for (const line of text.split('\n')) {
+      const s = line.trim();
+      if (!s) continue;
+      let ts = '';
+      try {
+        ts = String((JSON.parse(s) as { ts?: unknown }).ts ?? '');
+      } catch {
+        continue;
+      }
+      if (!ts) continue;
+      const t = Date.parse(ts);
+      if (Number.isFinite(t) && t <= bound && t > max) max = t;
+    }
+  }
+  return max;
+}
+
+/** Restore the materialized view to its state at `iso` (v2.4.0).
+ *  - target at/after the newest record → "restore to now": a true no-op only
+ *    when the disk view already equals the as-of-now replay; a stale view
+ *    (e.g. right after a restore to the past) IS restored back to latest;
+ *  - dry-run → compute + diff only, never touches disk;
+ *  - otherwise → back up profile.json to `profile.json.before-restore-<ts>`
+ *    (atomic, byte-identical copy) and write the as-of view back.
+ *  Throws on an unparseable `iso`. */
+export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: { dryRun?: boolean } = {}): RestoreReport {
+  const tMs = Date.parse(iso);
+  if (!Number.isFinite(tMs)) throw new Error(`restore: invalid ISO timestamp: ${iso}`);
+  const newest = maxRecordTsAtMost(guard, dataDir, Number.MAX_SAFE_INTEGER);
+  const toNow = newest > 0 && tMs >= newest;
+  const disk = loadProfile(guard, profileFilePath(dataDir));
+  // One replay, one diff: replayJournal({ untilTs }) already knows how to pick
+  // the basepoint and bound the records — restore must not re-implement it.
+  let target: ProfileDoc;
+  let diff: RestoreDiff;
+  if (toNow) {
+    target = replayJournal(guard, dataDir, { untilTs: newest }).doc;
+    diff = diffAgainstDisk(disk, target);
+    if (isNoDiff(diff)) {
+      // genuinely current: report and return without writing anything
+      return { restoredTo: newest, backupPath: '', wrote: false, toNow, diff };
+    }
+  } else {
+    target = replayJournal(guard, dataDir, { untilTs: tMs }).doc;
+    diff = diffAgainstDisk(disk, target);
+  }
+  const report: RestoreReport = {
+    restoredTo: maxRecordTsAtMost(guard, dataDir, tMs),
+    backupPath: '',
+    wrote: false,
+    toNow,
+    diff,
+  };
+  if (opts.dryRun) return report;
+
+  const profileAbs = profileFilePath(dataDir);
+  let backupPath = '';
+  if (fs.existsSync(guard.assert(profileAbs))) {
+    // pre-restore backup first (atomic plaintext copy of the encrypted
+    // container — byte-identical, still DPAPI-readable on this machine)
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    let candidate = path.join(dataDir, `profile.json.before-restore-${stamp}`);
+    let n = 1;
+    while (fs.existsSync(guard.assert(candidate))) {
+      candidate = path.join(dataDir, `profile.json.before-restore-${stamp}-${n}`);
+      n += 1;
+    }
+    writeText(guard, candidate, fs.readFileSync(guard.assert(profileAbs), 'utf8'));
+    backupPath = candidate;
+  }
+  saveJson(guard, profileAbs, target);
+  report.backupPath = backupPath;
+  report.wrote = true;
+  return report;
+}
+
 // ── wipe (HB-21, 2026-10-17) ───────────────────────────────────────────────
 // `profile wipe` used to delete three files: the materialized view, the inbox
 // and the live journal. The journal is the authority, and its history lives on
@@ -568,6 +784,12 @@ export function rebuildProfile(
 const WIPE_FILES = ['profile.json', 'profile_inbox.jsonl', 'profile_journal.jsonl', SNAPSHOT_FILE];
 const WIPE_PATTERNS: RegExp[] = [
   /^profile_journal\.archive-/,
+  // v2.4.0: the dated snapshot archives (profile/snapshot.ts) are restore
+  // basepoints — a wipe that left them behind let `profile restore` regrow the
+  // memory (the HB-21 hole, second time around). Same for the pre-restore
+  // backups restoreAt writes. Keep in sync with SNAPSHOT_ARCHIVE_NAME_RE above.
+  /^profile_snapshot\.\d+\.json$/,
+  /^profile\.json\.before-restore-\d{14}(-\d+)?$/,
   /\.bak-migrate-\d{14}$/,
   /\.incoming-\d{14}$/,
 ];

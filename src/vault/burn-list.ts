@@ -10,6 +10,7 @@ import type { WorkspacePaths } from '../core/paths.js';
 import { shredFileSync } from '../core/atomic-fs.js';
 import { appendAuditLine } from '../core/audit-log.js';
 import { matchFilesRecursive } from '../core/fs-walk.js';
+import { SNAPSHOT_ARCHIVE_NAME_RE } from '../profile/snapshot.js';
 
 export interface BurnTarget {
   /** Relative to dataDir. Files are shredded (overwrite x3) then deleted. */
@@ -63,6 +64,15 @@ export const BURN_LIST: BurnTarget[] = [
   // above — the persona report log records WHAT SHE SAID (spoken / seed_ids /
   // profile_ids / reason), so a burn that skips it is a burn that lies.
   { file: 'profile_snapshot.json', note: '画像快照（journal 轮转基线）' },
+  // v2.4.0: dated snapshot archives (profile restore 的还原点) each hold one
+  // fold's full doc — same memory as the canonical file above, so a burn that
+  // skipped them would leave the profile restorable. The regex (not a prefix)
+  // so the canonical `profile_snapshot.json` is only matched by its own row.
+  { match: SNAPSHOT_ARCHIVE_NAME_RE, note: '画像快照归档（每日还原点，profile_snapshot.<ts>.json）' },
+  // v2.4.0: `profile restore` backs the current view up before overwriting
+  // (profile.json.before-restore-<ts>) — a full copy of the pre-restore
+  // memory, so it burns with the rest (same reasoning as .bak-migrate above).
+  { match: /^profile\.json\.before-restore-\d{14}(-\d+)?$/, note: '画像恢复前备份（profile restore 产物）' },
   { file: 'cursors.json', note: '观察游标（会话事件位点）' },
   { file: 'seed_report.jsonl', note: '投递报账日志（加密）' },
   { file: 'preference.json', note: '话题偏好统计' },
