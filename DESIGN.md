@@ -68,7 +68,8 @@
 | `src/screen/vision.ts`                                | 双引擎读图路由（native / modlens / auto）与错误文本清洗（scrub 截图路径）                                                                                                                                                                 |
 | `src/env/envpulse.ts`                                 | 空闲/锁屏探测 + presence 判定，落盘 `envpulse.json` 快照与 `logs/envpulse.jsonl` 脉冲流                                                                                                                                                   |
 | `src/profile/store.ts` / `consolidate.ts`             | 4 分区用户画像：journal 是唯一权威（明文），`profile.json` 是可重建的加密物化视图；引擎室增量整合（LLM 提名、代码裁决）                                                                                                                   |
-| `src/profile/digest.ts` / `snapshot.ts`               | 处境摘要（字符预算 `BUDGET_CHARS`）与 journal 折叠快照（阈值 `SNAPSHOT_THRESHOLD`）                                                                                                                                                       |
+| `src/profile/digest.ts` / `snapshot.ts`               | 处境摘要（字符预算 `BUDGET_CHARS`）与 journal 折叠快照（阈值 `SNAPSHOT_THRESHOLD`，另存版本化快照并支持 as-of 恢复）                                                                                                                     |
+| `src/profile/commit.ts` / `turn-context.ts` / `person-tool.ts` | 画像写入唯一出口 `commitOps`（`profile_op` 审计）、一轮裁决的上下文单例、引擎室的 `person_write` / `person_read` 工具                                                                                                  |
 | `src/notepad/` · `src/ledger/` · `src/excerpt/`       | 陪伴 Agent 专属工具后端：心事匣（单格便签）、账本与错题本（live-only + 归档）、摘抄本                                                                                                                                                     |
 | `src/weekly/report.ts`                                | 每周回顾生成（7 天滚动锚点）、周锚点记录与历史周报保留裁剪                                                                                                                                                                                |
 | `src/statusbar/`                                      | `time-inject.ts`（用户轮次注入当前时间与距上次发言间隔，跳过子代理与非用户源）+ `track.ts`（双轨状态栏，只在投递会话渲染）+ `store.ts`（状态卡）                                                                                          |
@@ -99,6 +100,7 @@
 | `profile_journal.jsonl`                  | **明文 JSONL**   | `profile/store.ts`                           | 画像唯一权威，append-only                                                                          |
 | `profile_snapshot.json`                  | **KHBV2 加密**   | `profile/snapshot.ts`                        | journal 折叠快照                                                                                   |
 | `profile_journal.archive-*.jsonl`        | 明文 JSONL       | `profile/snapshot.ts`                        | 快照轮换出的历史分片                                                                               |
+| `profile_snapshot.<baselineMs>.json`     | **KHBV2 加密**   | `profile/snapshot.ts`                        | 每次折叠的版本化快照（同日只留最后一份，按 `profile.retentionDays` 按天裁剪，canonical 永不删）     |
 | `profile_inbox.jsonl`                    | **KHBV2 整文件** | `profile/inbox.ts`                           | 待整合的聊天观察、屏幕描述与闲逛摘录队列                                                           |
 | `profile_rhythm.json`                    | 明文 JSON        | `rhythm/rhythm.ts`                           | presence 直方图（30 天滚动）                                                                       |
 | `envpulse.json`                          | 明文 JSON        | `env/envpulse.ts`                            | 最新环境快照（空闲/锁屏/presence）                                                                 |
@@ -196,6 +198,11 @@
   - `ledger`（账本）与 `corrections`（错题本）：同一开关 `ledgerTool`，actions `add` / `list` / `done`，单条上限 `MAX_TEXT`（120 字）。`done` 把行从活页摘进归档（见下）。
   - `excerpt`（摘抄本，开关 `excerptTool`）：工具 actions `add` / `list` / `remove`。`open` 只有 CLI 有，不在工具 schema 里。
   - `seed_report`（素材报账，开关 `seedReportTool`）：必填 `spoken`（`material` / `heartfelt` / `silent`）与 `delivery_id`，素材需 `seed_ids`。沉默可带 `reason`，枚举 `不想说话` / `素材不搭` / `在忙或刚聊过`。超时 15s。
+- **引擎室画像工具**（v2.4.0，`src/profile/person-tool.ts`）
+  - `person_write`：动作 ADD / UPDATE / INVALIDATE / NOOP / CHAT_SEED；`partition` / `topic` / `subTopic` 分层报错并直接给合法值，`partition` 填整条路径时返回拆分提示。
+  - `person_read`：按分区 / 关键字筛，默认 20 条、上限 50。
+  - 按 agent 作用域挂载（`attachPersonTools` / `detachEngineRoomPersonTools`）：创建 / 复用 / 轮换三条路径都先摘后挂；旧宿主回退全局注册，用 `when` 判 home session 并带幂等守卫。
+  - 写入统一走 `commitOps`：每次 `loadProfile` 现读，落盘成功才计数；整理改为逐条交单，零交单判 `consolidation_empty` 保留 inbox 并重试一次。
 - **会话闸门**（v2.3.0，`src/core/session-gate.ts`）
   - 三种拒收理由：`archived`（在 workspace.json 归档集合里）；`subagent`（header.origin 是 subagent，或 delegationDepth>0，或前 8 条事件含 subagent/descriptor）；`broken`（严格读返回 null，或最后一轮 turn/end 带显式 reason:null）。
   - 裁决缓存 60 秒（`SESSION_GATE_TTL_MS`），同一拍的观察与投递只记一条 `session_skipped`。
@@ -306,6 +313,7 @@ Config schema 定义在 `src/index.ts:129`。包内 `cordis.patch.yml` 只 inser
 | `profile.confidenceCap`                  | `{chat:0.6, screen:0.4, browse:0.4}`          | `0–1`             | 不同来源证据写入画像时的置信度天花板                                                     |
 | `profile.volatileDays`                   | `14`                                          | `>= 1`            | volatile（短期状态）条目的过期天数                                                       |
 | `profile.stableLowActivityDays`          | `180`                                         | `>= 1`            | stable 条目多久未命中后打上 lowActivity 标记                                             |
+| `profile.retentionDays`                  | `30`                                          | `>= 1`            | 画像快照与归档的保留天数（非法值回退 30；canonical 永不删）                              |
 | `profile.psyEnabled`                     | `false`                                       | `boolean`         | 是否启用 psy（心理与情感倾向）分区                                                       |
 | `observe.maxChars`                       | `80`                                          | `[20,2000]`       | 单条用户发言摘录进收件箱的最大字符数                                                     |
 | `observe.perBeat`                        | `10`                                          | `[1,100]`         | 单跳最多从单个观察会话消费多少条新用户发言                                               |
@@ -502,6 +510,7 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 | `inbox_locked`                                 | `runId`, `drained`, `reason`                                                                                                   | 收件箱锁冲突（`src/profile/consolidate.ts:362`）                                                                             |
 | `profile_schema_fallback`                      | `source`, `reason`                                                                                                             | 画像 schema 回落（`src/profile/consolidate.ts:251`）                                                                         |
 | `profile_snapshot` / `profile_snapshot_failed` | `why`, `lines` 等                                                                                                              | journal 折叠快照成功 / 失败（`src/profile/snapshot.ts:106` / `:109`）                                                        |
+| `profile_op`                                   | `runId`, `op`, `id`, `chars`                                                                                                   | 单条画像操作落盘成功（`src/profile/commit.ts`，不含正文）                                                                    |
 | `observed`                                     | `sessionId`, `added`, `cursor`                                                                                                 | 观察成功（`src/core/orchestrator.ts:1591`）                                                                                  |
 | `observe_error`                                | `sessionId`, `error`                                                                                                           | 观察失败（:1597）                                                                                                            |
 | `cursor_format_discarded`                      | —                                                                                                                              | 游标格式作废                                                                                                                 |

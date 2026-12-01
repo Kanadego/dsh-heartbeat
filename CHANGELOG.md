@@ -2,7 +2,7 @@
 
 dsh-heartbeat 的完整版本历史，最新的在最上面。
 
-> [README](README.md) 的「版本更新」章节只保留**当前大版本**（v2.2.x）——插件市场的「更新内容」读的就是那一节，所以那里不搬空；更早的记录都收在这里。
+> [README](README.md) 的「版本更新」章节只保留**当前大版本**（v2.4.x）——插件市场的「更新内容」读的就是那一节，所以那里不搬空；更早的记录都收在这里。
 
 - 逐版独立的 release notes（v1.6.2 起）：[docs/releases/](docs/releases/README.md)
 - v1.4.x 及更早：见 [docs/releases/legacy-changelog.md](docs/releases/legacy-changelog.md)
@@ -10,6 +10,19 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 ---
 
 <details open>
+<summary><b>v2.4.x</b></summary>
+
+### v2.4.0 · 2026-12-01（画像写入收口 · 快照与时间旅行恢复 · 新工具 person_write/person_read）
+
+- **画像写入收口**：新增 `src/profile/commit.ts` 作为写画像的唯一出口，每次 `loadProfile` 现读，落盘成功才计数；每个 applied op 记一条 `profile_op` 审计（只记 runId/op/id/chars，不含正文）。
+- **两个新工具**：`person_write`（ADD/UPDATE/INVALIDATE/NOOP/CHAT_SEED，partition/topic/subTopic 分层报错并直接给合法值）与 `person_read`（按分区/关键字筛，默认 20 条、上限 50）。新版宿主按 agent 作用域挂载，创建/复用/轮换三条路径都重挂；旧宿主回退全局注册。
+- **整理改为逐条交单**：`consolidate.ts` 删掉 JSON 解析管线，一轮内逐条提交；零交单判 `consolidation_empty` 保留 inbox 并带提示重试一次，结算走 `commitOps(空 ops, {age:true})`。
+- **画像快照**：`snapshot.ts` 每次折叠另存 `profile_snapshot.<baselineMs>.json`（同日只留最后一份），按天裁剪归档，canonical 永不删；保留天数读 `profile.retentionDays`，非法值回退 30。
+- **时间旅行恢复**：`store.ts` 的 `replayJournal` 支持 `untilTs` 上界，`restoreAt` 以 as-of 目标时刻重放并写回（先备份 `profile.json.before-restore-<14位>` 再原子写回）；「恢复到最新」按 as-of-now 对比磁盘，视图陈旧时真的写回。
+- **命令行**：新增 `profile snapshots` / `profile restore --at <ISO> [--dry-run]` / `profile log --id`；vault burn-list 与 migrate 的文件清单带上归档与恢复前备份。
+
+</details>
+<details>
 <summary><b>v2.3.x</b></summary>
 
 ### v2.3.0 · 2026-11-18（会话闸门 · 报账锁 · 账本归档 · 心事匣 · 原生看图）
