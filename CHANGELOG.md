@@ -2,10 +2,25 @@
 
 dsh-heartbeat 的完整版本历史，最新的在最上面。
 
-> [README](README.md) 的「版本更新」章节只保留**当前大版本**（v2.4.x）——插件市场的「更新内容」读的就是那一节，所以那里不搬空；更早的记录都收在这里。
+> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.4.x，并展开最新小版本 v2.4.0；更早的记录都收在这里。
 
 - 逐版独立的 release notes（v1.6.2 起）：[docs/releases/](docs/releases/README.md)
 - v1.4.x 及更早：见 [docs/releases/legacy-changelog.md](docs/releases/legacy-changelog.md)
+
+## 先看结论：我需要做什么
+
+| 你的情况 | 建议动作 |
+| --- | --- |
+| 从 v2.3.x 升级到 v2.4.0 | 先导出迁移包备份，再正常升级并重启。无需手动迁移画像；升级后检查「画像」页与心跳日志 |
+| 想查看历史还原点 | 使用 `profile snapshots`；默认查看保留窗口内的快照 |
+| 想恢复某个时间点的画像 | 先用 `profile restore --at <ISO> --dry-run` 预览，再执行真实恢复；恢复前会自动备份当前视图 |
+| 恢复后 `profile verify` 报差异 | 这是预期行为；`profile rebuild` 可回到最新状态 |
+| 想调整快照保留天数 | 在用户策略文件 `settings/policy.json` 设置 `profile.retentionDays`；默认 30 天，面板暂无入口 |
+| 使用旧 DSH 宿主 | 画像工具会回退到全局注册并加正身会话校验；功能不缺失，但工具隔离粒度依赖宿主能力 |
+
+**当前兼容范围**：插件 v2.4.0，Node `>=22.19.0`，DSH `0.2.2-rc.1` 及以上。
+
+**日期与证据**：v2.4.0 文档日期为 2026-12-01；Git release commit 为 `2e58032`（2026-12-01，`chore(release): v2.4.0`）。`v2.4.0` tag 与 GitHub Release 已于 2026-12-03 发布。
 
 ---
 
@@ -14,12 +29,39 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 
 ### v2.4.0 · 2026-12-01（画像写入收口 · 快照与时间旅行恢复 · 新工具 person_write/person_read）
 
-- **画像写入收口**：新增 `src/profile/commit.ts` 作为写画像的唯一出口，每次 `loadProfile` 现读，落盘成功才计数；每个 applied op 记一条 `profile_op` 审计（只记 runId/op/id/chars，不含正文）。
-- **两个新工具**：`person_write`（ADD/UPDATE/INVALIDATE/NOOP/CHAT_SEED，partition/topic/subTopic 分层报错并直接给合法值）与 `person_read`（按分区/关键字筛，默认 20 条、上限 50）。新版宿主按 agent 作用域挂载，创建/复用/轮换三条路径都重挂；旧宿主回退全局注册。
-- **整理改为逐条交单**：`consolidate.ts` 删掉 JSON 解析管线，一轮内逐条提交；零交单判 `consolidation_empty` 保留 inbox 并带提示重试一次，结算走 `commitOps(空 ops, {age:true})`。
-- **画像快照**：`snapshot.ts` 每次折叠另存 `profile_snapshot.<baselineMs>.json`（同日只留最后一份），按天裁剪归档，canonical 永不删；保留天数读 `profile.retentionDays`，非法值回退 30。
-- **时间旅行恢复**：`store.ts` 的 `replayJournal` 支持 `untilTs` 上界，`restoreAt` 以 as-of 目标时刻重放并写回（先备份 `profile.json.before-restore-<14位>` 再原子写回）；「恢复到最新」按 as-of-now 对比磁盘，视图陈旧时真的写回。
-- **命令行**：新增 `profile snapshots` / `profile restore --at <ISO> [--dry-run]` / `profile log --id`；vault burn-list 与 migrate 的文件清单带上归档与恢复前备份。
+#### 用户能感知的变化
+
+- 画像整理更稳定：一条不合法只影响那一条，不再让整轮失败。
+- 新增画像快照：达到流水阈值或当天首次产生非空流水时自动保存，按天归档，默认保留 30 天。
+- 新增时间旅行恢复：可把当前画像视图恢复到历史时间点，支持先预览；真正恢复前自动备份当前版本。
+- 换机迁移与彻底焚毁会带上画像快照归档、恢复前备份、周报和账本归档，不再遗漏还原点。
+
+#### 开发者与 Agent 可见的变化
+
+- **统一写出口**：新增 `src/profile/commit.ts`。所有画像写入经过 `commitOps`，每次落盘前重新读取 `profile.json`，避免覆盖并发写入。
+- **单条审计**：每个成功操作写一条 `profile_op`，只记 `runId` / `op` / `id` / `chars`，不记正文。
+- **两个引擎室工具**：`person_write` 支持 `ADD` / `UPDATE` / `INVALIDATE` / `NOOP` / `CHAT_SEED`；`person_read` 支持分区、关键字、失效条目筛选，默认 20 条、上限 50。
+- **作用域挂载**：首选注册在引擎室 agent 自身作用域；旧宿主回退全局 + `when`，再旧的宿主回退执行层会话校验。创建、复用、轮换三条路径都先摘后挂，并有幂等守卫。
+- **逐条交单**：整合轮不再解析 JSON 数组。模型逐条调用 `person_write`，错误当场返回 hint；零交单保留收件箱并重试一次，第二次仍为空记 `consolidation_empty`。
+- **快照版本化**：`profile_snapshot.<baselineMs>.json` 保存每次折叠的还原点；同一本地日只留最后一份，canonical `profile_snapshot.json` 永不删。
+- **as-of 重放**：`replayJournal({untilTs})` 选择目标时刻之前最近的快照，并只应用 `ts <= untilTs` 的记录。
+- **恢复语义**：`restoreAt` 只改写 `profile.json`，不修改 journal；恢复前写入 `profile.json.before-restore-<ts>`。因此恢复后 `verify` 报差异是预期行为，`rebuild` 回到最新。
+- **CLI**：新增 `profile snapshots`、`profile restore --at <ISO> [--dry-run]`、`profile log --id <entryId>`。
+- **迁移/焚毁**：dated snapshot、恢复前备份、周报与账本归档纳入相应清单；`profile wipe` 也会删除这些可重建来源。
+
+#### 升级动作
+
+1. 先在面板「设置 → 换机迁移」导出迁移包，或备份整个 `heartbeat-data`。
+2. 正常升级插件并重启 DSH。
+3. 打开「画像」页确认四个分区可读；打开「状态」页确认心跳正常。
+4. 如需调整快照保留天数，再修改用户策略文件；普通用户不需要操作。
+
+#### 兼容与边界
+
+- 无需手动迁移画像；旧 journal 与旧快照仍可读取。
+- `profile.retentionDays` 只从用户策略层读取，合法范围 1–3650，非法值回退 30；它不是面板字段。
+- 恢复操作当前只有 CLI，没有 Web 面板按钮。
+- 画像工具在旧宿主上的全局回退依赖 `when` 或执行层校验；宿主连这两层都不支持时，隔离能力会减弱，但调用仍受当前实现允许的执行上下文约束。
 
 </details>
 <details>

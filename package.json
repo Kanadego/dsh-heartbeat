@@ -48,6 +48,7 @@
     "icon.svg",
     "locale",
     "README.md",
+    "USAGE-GUIDE.md",
     "LICENSE"
   ],
   "engines": {
@@ -63,7 +64,7 @@
     "qrcode": "^1.5.4"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": "^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4"
+    "@deepseek-ai/dsh-llm": "^0.2.2-rc.1 || ^0.2.3-0"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-llm": "^0.1.7-rc.1",
