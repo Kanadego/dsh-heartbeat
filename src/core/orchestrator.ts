@@ -89,6 +89,45 @@ export type {
   BeatTrigger,
 } from './orchestrator/types.js';
 export { BeatAbortedError, throwIfAborted, withTimeout, DISPOSE_ABORT_TEXT } from './orchestrator/abort.js';
+import {
+  looksPermanentResumeFailure,
+  sessionEvents,
+  sessionEventCount,
+  selectedPresetId,
+  isContextOverflowError,
+  unwrapHomeHandle,
+  agentLooksAlive,
+  assistantText,
+  terminalTurnError,
+  hostUserMessage,
+} from './orchestrator/session-view.js';
+import {
+  seedAuditSink,
+  spokeTextSince,
+  turnEndKindSince,
+  classifySilentReason,
+  silentAuditLine,
+} from './orchestrator/audit.js';
+
+// Batch 3 / D2: the session-view helpers and the audit attribution chain moved
+// into their own modules. Re-export exactly what this module exported before,
+// so the 30 external import sites keep resolving unchanged and the runtime
+// export surface stays identical.
+export {
+  looksPermanentResumeFailure,
+  sessionEvents,
+  sessionEventCount,
+  selectedPresetId,
+  isContextOverflowError,
+  agentLooksAlive,
+} from './orchestrator/session-view.js';
+export {
+  spokeTextSince,
+  turnEndKindSince,
+  TURN_END_FAILURE_REASONS,
+  classifySilentReason,
+  silentAuditLine,
+} from './orchestrator/audit.js';
 
 /** Live-reschedule hook: the settings card may change the interval at runtime. */
 let reschedule: ((intervalMin: number) => void) | null = null;
@@ -146,69 +185,6 @@ export function focusPendingAt(now: number): number {
   return now < focusUntil ? focusUntil : 0;
 }
 
-/** Resume errors that will never succeed on retry.
- *
- * Deferral exists for errors that age out (write-handle ownership races at
- * startup, transient persistence states). A refused session migration is not
- * one of those: the artifact stays refused, so a deferred beat repeats forever
- * behind an unrecoverable home session — its history untouched and every hop
- * agentless (issue #2, 2026-10-10: a 172 KB v3 file with a dangling tool call,
- * 7.9k rounds of history, "有身体没大脑"). These get the create path instead,
- * which already falls back to a fresh session when even that fails.
- *
- * Matched on the serialized error: `agents.resume` surfaces host errors as
- * strings, e.g. `agent_resume_failed: SessionFormatUnsupportedError: Session
- * migration from v3 to v4 refuses the transformed artifact: step/end leaves
- * unresolved tool call call_00_…`.
- */
-export function looksPermanentResumeFailure(error: string): boolean {
-  return [
-    /SessionFormatUnsupportedError/i,
-    /refuses the transformed artifact/i,
-    /session migration[^]*refus/i,
-  ].some((re) => re.test(error));
-}
-
-/** Read a session's event log across harness versions. 0.1.2-rc.1 dropped
- * `Session.events`, so prefer the official snapshot accessor and keep the
- * legacy property as a fallback for ≤0.1.1-rc.2.
- *
- * H-05: pass `fromSeq` when paging — the host filters BY SEQ, so the cursor
- * keeps meaning the right thing even after auto-compaction rewrites the log. */
-export function sessionEvents(session: HostSession | undefined, fromSeq?: number): HostEvent[] {
-  if (!session) return [];
-  if (typeof session.snapshotEvents === 'function') {
-    try {
-      const snapshot = fromSeq === undefined ? session.snapshotEvents() : session.snapshotEvents(fromSeq);
-      if (Array.isArray(snapshot)) return snapshot;
-    } catch { /* fall through to the legacy accessor */ }
-  }
-  const all = Array.isArray(session.events) ? session.events : [];
-  return fromSeq === undefined ? all : all.slice(fromSeq);
-}
-
-/** Current event count; `seq` is the log length and costs no array copy. */
-export function sessionEventCount(session: HostSession | undefined): number {
-  if (!session) return 0;
-  if (typeof session.seq === 'number') return session.seq;
-  return sessionEvents(session).length;
-}
-
-/** Which agent preset a session joined, read back from its own event log.
- *
- * A session that came up through the session-start picker records
- * `agent-preset/selected`; later selections win. A session that never joined
- * one has no such event — the caller decides what to do with that. */
-export function selectedPresetId(events: HostEvent[]): string | undefined {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const e = events[i];
-    if (e?.type !== 'agent-preset/selected') continue;
-    const id = (e.data as { agentPreset?: unknown } | undefined)?.agentPreset;
-    if (typeof id === 'string' && id.trim() !== '') return id.trim();
-  }
-  return undefined;
-}
-
 // ── home-session rotation (2026-09-30 context-overflow death spiral) ─────
 // The home session grows unboundedly (every beat appends time injections,
 // observation summaries and consolidation prompts that carry the whole
@@ -221,11 +197,6 @@ export function selectedPresetId(events: HostEvent[]): string | undefined {
 
 /** Proactive threshold: rotate the home once its event count reaches this. */
 export const HOME_ROTATE_EVENT_COUNT = 3000;
-
-/** Context-overflow marker for the reactive trigger (provider wording varies). */
-export function isContextOverflowError(msg: string): boolean {
-  return /CONTEXT_WINDOW_EXCEEDED|context overflow/i.test(msg);
-}
 
 /** Proactive decision (pure): rotate once the home reaches the threshold. */
 export function shouldRotateHome(input: { eventCount: number; threshold?: number }): boolean {
@@ -794,24 +765,6 @@ function archiveSessionBestEffort(deps: OrchestratorDeps, sessionId: string, why
   }
 }
 
-function unwrapHomeHandle(handle: unknown): HostAgent {
-  return (handle as { agent?: HostAgent }).agent ?? (handle as HostAgent);
-}
-
-/** H-02: a cached handle can outlive its session. The host disposes agents on
- *  config edits and on session archives and tells this module nothing — a
- *  promise that had resolved to a dead handle was reused forever, which
- *  surfaced as "the heartbeat simply stopped" with nothing in the log. Probe
- *  cheaply and drop the cache when the probe fails. */
-export function agentLooksAlive(agent: HostAgent | null | undefined): boolean {
-  if (!agent) return false;
-  const probe = agent as unknown as { disposed?: unknown };
-  if (probe.disposed === true) return false;
-  // A live handle always carries its session; a disposed one may keep a stale
-  // reference, hence both checks.
-  return Boolean(agent.session);
-}
-
 /** Re-pin the engine-room allow-list on a REUSED home agent.
  *
  * `ensureAgent`'s live branch deliberately skips `setup` — the agent is
@@ -954,78 +907,6 @@ async function ensureAgent(deps: OrchestratorDeps): Promise<HostAgent | null> {
     }
   })();
   return agentPromise;
-}
-
-/** Extract assistant text from a session event (shape-defensive).
- *
- * Reasoning blocks are NOT the answer. `deepseek-flash` drafts the same JSON in
- * its reasoning (`… Output: {"speak":false}`) and repeats it in the text block;
- * concatenating both produced `{"speak":false}{"speak":false}`, which broke
- * JSON.parse at position 15 (2026-09-10). Keep only real text blocks. */
-function assistantText(e: { type: string; data?: unknown }): string {
-  const data = e.data as
-    | { content?: unknown; message?: { content?: unknown } }
-    | undefined;
-  const content = data?.content ?? data?.message?.content;
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return (content as { type?: string; text?: unknown }[])
-      .filter((c) => c.type !== 'reasoning' && typeof c.text === 'string')
-      .map((c) => String(c.text))
-      .join('\n');
-  }
-  return '';
-}
-
-/** Terminal error of the last turn in `events[from..]`, when it failed.
- * Provider/adapter/prompt-assembly failures end the turn without ever logging
- * an assistant message, so they are invisible unless we read the turn's end
- * reason (or the failure carried by the turn's stream). The stream that embeds
- * a failure changed shape across harness versions: 0.1.1–0.1.2 logged finish
- * chunks as `assistant/chunk` events; 0.1.5-rc.1+ logs whole failed attempts
- * as `assistant/attempt` with the stream in `data.stream` — both are scanned. */
-function terminalTurnError(events: HostEvent[], from: number): string | undefined {
-  const describeFailure = (reason: { kind?: string; failure?: { code?: string; message?: string } } | undefined): string | undefined => {
-    if (reason?.kind !== 'error') return undefined;
-    return [reason.failure?.code, reason.failure?.message].filter(Boolean).join(' ') || 'turn error (no detail)';
-  };
-  for (let i = events.length - 1; i >= from; i--) {
-    const e = events[i]!;
-    if (e.type === 'turn/end') {
-      const reason = (e.data as { reason?: { kind?: string; error?: { code?: string; message?: string } } } | undefined)?.reason;
-      if (reason?.kind !== 'error') return undefined; // completed turn, just no text
-      return [reason.error?.code, reason.error?.message].filter(Boolean).join(' ') || 'turn error (no detail)';
-    }
-    if (e.type === 'assistant/chunk') {
-      const chunk = (e.data as { chunk?: { type?: string; reason?: { kind?: string; failure?: { code?: string; message?: string } } } } | undefined)?.chunk;
-      const described = describeFailure(chunk?.reason);
-      if (chunk?.type === 'finish' && described) return described;
-    }
-    if (e.type === 'assistant/attempt') {
-      const stream = (e.data as { stream?: unknown } | undefined)?.stream;
-      if (!Array.isArray(stream)) continue;
-      // Newer generations of this loop embed a finish/error chunk in the stream.
-      for (let j = stream.length - 1; j >= 0; j--) {
-        const record = stream[j] as { type?: string; chunk?: { type?: string; reason?: { kind?: string; failure?: { code?: string; message?: string } } } } | undefined;
-        const described = describeFailure(record?.chunk?.reason);
-        if (record?.type === 'chunk' && record.chunk?.type === 'finish' && described) return described;
-      }
-    }
-  }
-  return undefined;
-}
-
-/** Strict host message factory. Throws if dsh-llm is unavailable — we NEVER
- * splice hand-rolled messages: they lack message ids and corrupt the
- * persisted session (r5: SessionPersistenceCorruptionError root cause). */
-async function hostUserMessage(text: string, label: string): Promise<unknown> {
-  const { createUserMessage } = await import('@deepseek-ai/dsh-llm');
-  return createUserMessage({
-    content: [{ type: 'text', text }],
-    // 0.1.7 V4: kind:'plugin' is a retired generic wrapper, refused on write
-    // ("producer-owned source kind") — the producer names its own kind.
-    source: { kind: 'heartbeat', plugin: 'heartbeat', form: 'snapshot', sections: [{ name: 'heartbeat', text: label }] },
-  });
 }
 
 /** Run one model turn on the heartbeat agent; returns the assistant text. */
@@ -1263,18 +1144,6 @@ export function parseJsonBlock(raw: string): unknown {
 
 // ── phase implementations (§7) ──────────────────────────────────────────
 
-/** Seed lifecycle audit sink (v1.9.0): pool mutations land in heartbeat.jsonl.
- *  A failed append must never break the beat. */
-function seedAuditSink(paths: WorkspacePaths): (entry: Record<string, unknown>) => void {
-  return (entry) => {
-    try {
-      appendAuditLine(paths.logsDir + '/heartbeat.jsonl', entry);
-    } catch {
-      /* audit must never break the beat */
-    }
-  };
-}
-
 /** v2.4.0: the consolidation turn runs WITH tools — the engine-room agent
  *  delivers verdicts through person_write instead of returning a JSON array.
  *  One constant: this prefix and the prompt's own delivery rules (RULES in
@@ -1376,103 +1245,6 @@ export function loadCursors(file: string): { sessions: Record<string, number>; d
  * one pure function; re-exported here for existing importers.)
  */
 export { pickSpokenLine } from './material.js';
-
-/**
- * H-67: the objective record of "she actually said something". The delivery
- * turn's idle wait can time out *after* the model streamed its answer into the
- * session, so the timeout path must not be reported as a plain failure — it
- * looks for Chinese assistant text appended past `fromSeq` instead.
- */
-export function spokeTextSince(session: HostSession | undefined, fromSeq: number): string | null {
-  for (const e of sessionEvents(session, fromSeq)) {
-    if (typeof e.type !== 'string' || !e.type.startsWith('assistant/')) continue;
-    const d = e.data as {
-      content?: { type?: string; text?: string }[];
-      message?: { content?: { type?: string; text?: string }[] };
-    } | undefined;
-    const parts = d?.content ?? d?.message?.content ?? [];
-    const text = parts.filter((c) => c.type === 'text').map((c) => c.text ?? '').join('').trim();
-    if (!text) continue;
-    const picked = pickSpokenLine(text);
-    if (picked.spokeText) return picked.text;
-  }
-  return null;
-}
-
-/** H-archived: the reason.kind of the LAST turn/end this turn produced
- *  (`fromSeq` onward) — same paging contract as {@link spokeTextSince}. A
- *  `blocked` end means the delivery gate never opened and the model was never
- *  even asked, which is a very different failure from "she spoke English". */
-export function turnEndKindSince(session: HostSession | undefined, fromSeq: number): string | null {
-  let kind: string | null = null;
-  for (const e of sessionEvents(session, fromSeq)) {
-    if (e.type !== 'turn/end') continue;
-    const d = e.data as { reason?: { kind?: unknown } } | undefined;
-    if (typeof d?.reason?.kind === 'string') kind = d.reason.kind;
-  }
-  return kind;
-}
-
-/** Turn/end kinds the DSH host emits that are NOT a normal stop (B2 中2,
- *  2.3.0). Only 'completed' may carry a fact-silence (material's
- *  {@link TURN_END_SILENCE_KIND}); each failure kind gets its own spoke_failed
- *  reason, and a kind this codebase does not know fails closed with a generic
- *  string — never silence. Exported so the dictionary itself is test-pinned
- *  (B2 self-check ②: dropping an entry from this map must go red). */
-export const TURN_END_FAILURE_REASONS: Record<string, string> = {
-  blocked: 'target turn blocked',
-  error: 'target turn failed',
-  aborted: 'target turn aborted',
-  interrupted: 'target turn interrupted',
-  'max-tokens': 'target turn hit max tokens',
-  forked: 'target turn forked',
-};
-
-/** Reason for a delivery that produced no speakable text. Order matters: a
- *  known failure kind outranks everything (N15①/B2 中2 — none of these is "she
- *  chose silence"; blocked never asked, aborted is watchdog/host cancellation,
- *  max-tokens may be reasoning eating the whole budget), then the blind spot
- *  (B2 rework 低4: NO turn/end in the window means we cannot even claim the
- *  model produced nothing — name the unknown, don't blame the model), then the
- *  text states. 'completed' is consulted through the material.ts allowlist
- *  constant (B2 rework 低3), so retyping the allowlist moves BOTH callers. */
-export function classifySilentReason(raw: string, turnEndKind: string | null): string {
-  if (turnEndKind !== null) {
-    const failure = TURN_END_FAILURE_REASONS[turnEndKind];
-    if (failure) return failure;
-    if (turnEndKind !== TURN_END_SILENCE_KIND) return `target turn ${turnEndKind}`;
-  }
-  // B2 rework 低4: with no turn/end in the window, empty output and a hidden
-  // end are indistinguishable — the old 'empty model output' sent排障 chasing
-  // a model that may have spoken. Text that exists is still a fact about the
-  // text itself, so the non-Chinese discard keeps its own string.
-  if (turnEndKind === null && !raw.trim()) return 'turn end unknown';
-  if (!raw.trim()) return 'empty model output';
-  return 'non-Chinese output discarded';
-}
-
-/** B2 中5 (2.3.0): the fact-silence audit line, pure and exported so the N15①
- *  fields (reportedSpoken + turnEndKind riding along) have a regression test
- *  without running a full delivery beat. deliverPackage appends exactly this.
- *  `noOutputFault` (B2 rework 低2): TRUE when the turn_extraction_empty fault
- *  line ALSO fired for this beat (switch off, or no conclude was requested) —
- *  an empty body then gets suffixed so the two co-occurring lines read as one
- *  story instead of "statusbar silent vs audit fault". A silence-LINE body
- *  never gets the suffix: text existed, so no fault line fired. */
-export function silentAuditLine(
-  verdict: DeliveryVerdict,
-  reportedSpoken: SpokenKind | null,
-  turnEndKind: string | null,
-  noOutputFault = false,
-): { event: 'silent'; reason: string; reportedSpoken?: string; turnEndKind?: string } {
-  const base = verdict.silentReason ?? '正文为空';
-  return {
-    event: 'silent',
-    reason: noOutputFault && verdict.bodyEmpty ? `${base}（回合无输出）` : base,
-    ...(reportedSpoken ? { reportedSpoken } : {}),
-    ...(turnEndKind ? { turnEndKind } : {}),
-  };
-}
 
 /** 2.3.0 P0-4: drop one binding after the gate's policy said so. Only
  *  data/settings/bindings.json is touched — never the session itself. */
