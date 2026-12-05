@@ -1,0 +1,287 @@
+// Expression decision (batch 3 / D8): the decision/expression phase pair — the
+// gate verdict, the engine-room rumination turn, the target-session delivery —
+// the decision JSON reader and the dropped-material streak. Moved verbatim out
+// of src/core/orchestrator.ts.
+//
+// ONE deliberate body change: runScreenVision now pulls describeScreenVision in
+// with a dynamic import inside the closure. ../screen/vision.js statically
+// imports ../core/orchestrator.js (vision.ts:41), so a top-level import here would
+// close the orchestrator → expression → vision → orchestrator cycle that
+// probe-cycles reports; the dynamic form keeps the static graph acyclic.
+
+import type { AgentCancelCause, BeatContext } from './types.js';
+import { throwIfAborted } from './abort.js';
+import { noteBeat } from './home/beat-state.js';
+import { deliverPackage } from './delivery.js';
+import { agentTurn, nativeVisionTurn, IDLE_WAIT_TIMEOUT_MS } from './turn.js';
+import { assembleCandidates, buildRuminationPrompt, type MaterialInput } from '../material.js';
+import { getRuntime } from '../runtime.js';
+import { runGate } from '../../gate/gate.js';
+import { scanPending, ledgerFilePath } from '../../ledger/ledger.js';
+import { buildDigest, profileTopicEntries } from '../../profile/digest.js';
+import { loadProfile, profileFilePath } from '../../profile/store.js';
+import { readScreenJson } from '../../screen/screenpulse.js';
+import { activeSeeds, loadPool, seedsFilePath } from '../../seeds/pool.js';
+import { appendAuditLine } from '../audit-log.js';
+
+/** Tool-call markup leaked into assistant text is a deferred decision turn,
+ * not a delivery failure. Any left brace vetoes the heuristic so malformed or
+ * valid JSON keeps the normal parser path. */
+export function looksLikeToolCallMarkup(raw: string): boolean {
+  if (raw.includes('{')) return false;
+  return raw.includes('\uFF5C') || /parameter\s+name\s*=/.test(raw);
+}
+
+/** Parse the model's JSON object, tolerating the shapes a chat model actually
+ * emits: ```json fences, prose before/after, or a repeated object. Scan every
+ * brace-bounded candidate (left edge ascending, right edge descending) and take
+ * the first slice that parses — a naive first-`{`-to-last-`}` slice spans two
+ * objects and throws. */
+export function parseJsonBlock(raw: string): unknown {
+  const text = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  for (let start = text.indexOf('{'); start >= 0; start = text.indexOf('{', start + 1)) {
+    for (let end = text.lastIndexOf('}'); end > start; end = text.lastIndexOf('}', end - 1)) {
+      try {
+        return JSON.parse(text.slice(start, end + 1));
+      } catch { /* try a shorter slice */ }
+    }
+  }
+  throw new Error(text.includes('{') ? 'unparseable JSON object in model output' : 'no JSON object in model output');
+}
+
+/** ③ 闸门 → ④ Digest → ⑤ 决策（引擎室）→ ⑥ 表达（投递目标会话出声）→ ⑦ 留痕
+ *  两轮设计（r5）：决策轮的机器输出留在正身（引擎室），开口的表达轮改在
+ *  投递目标会话的 agent 上执行——话只出现在用户读的会话里。 */
+export async function expressionPhases(bc: BeatContext): Promise<void> {
+  throwIfAborted(bc.signal, 'expression');
+  const { deps, now } = bc;
+  const { guard, paths, policy } = deps;
+  const decision = await runGate(guard, policy, paths, now, bc.signal);
+  if (decision.verdict === 'SILENT') {
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'silent', reason: decision.reason });
+    noteBeat('silent', { reason: decision.reason });
+    return;
+  }
+  if (!bc.agent) {
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'spoke_failed', reason: 'no heartbeat agent' });
+    noteBeat('spoke_failed', { reason: 'no heartbeat agent' });
+    return;
+  }
+  const digest = buildDigest(guard, paths, policy, { windowClass: decision.window.cls });
+  // Native vision runs on this same agent (nativeVisionTurn); the guard above
+  // already proved it exists.
+  const visionAgent = bc.agent;
+  // N2: the screenshot is now spent only AFTER this beat has decided it will
+  // speak. Vision used to run before the empty-pool check, so a beat that then
+  // went silent ("no candidates") still burned a full native model round on a
+  // picture nobody would ever use. The idleMode fallback below (画像兜底) is a
+  // speaking path too, so it keeps its screen.
+  const runScreenVision = async (): Promise<{ vision: string; windows: string[] } | undefined> => {
+    // spec ①② (2026-09-18): per-beat vision. v2.2.1-native.1: the agent reads the
+    // shot itself (`engine=native`, the default `auto`), ModLens stays the
+    // fallback (`engine=modlens`) — see data/settings/vision.json. Only when
+    // vision SUCCEEDED do the screen summary and taskbar titles reach the
+    // rumination agent; on failure `screen` stays undefined — no image, no titles,
+    // no invented "我在干嘛".
+    // 静态 import 会合成 orchestrator → expression → vision → orchestrator 的环
+    // （vision.ts:41 反向静态 import 了 orchestrator.js），probe-cycles 只统计静态
+    // 边，所以这里放函数体内动态取。moduleUrl 语义不变：createRequire(import.meta.url)
+    // 从包内任意文件向上都能找到 node_modules；本文件仍在 src/core/orchestrator/ 下。
+    const { describeScreenVision } = await import('../../screen/vision.js');
+    const screenVision = await describeScreenVision(guard, paths, {
+      moduleUrl: import.meta.url,
+      signal: bc.signal,
+      // Settings-page / composition `visionEngine` (v2.2.1-native.1): '' follows
+      // data/settings/vision.json, then the built-in default (auto).
+      configuredEngine: getRuntime().flags.visionEngine(),
+      turn: (shot, prompt, o) => nativeVisionTurn(deps, visionAgent, shot, prompt, {
+        timeoutMs: o.timeoutMs,
+        ...(o.signal === undefined ? {} : { signal: o.signal }),
+        label: 'vision',
+      }),
+    });
+    let screen: { vision: string; windows: string[] } | undefined;
+    if (screenVision.ok && screenVision.summary) {
+      const sj = readScreenJson(guard, paths);
+      const titles = sj ? [sj.title, ...sj.windows.map((w) => w.title)].filter((t) => t && t.trim()) : [];
+      screen = { vision: screenVision.summary, windows: titles.map((t) => t.trim().slice(0, 40)).slice(0, 10) };
+    }
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+      event: 'screen_vision', ok: screenVision.ok,
+      // engine names the engine behind the result (native / modlens); the event
+      // keeps its old name and keys, and never carries the picture or its path.
+      ...(screenVision.engine === undefined ? {} : { engine: screenVision.engine }),
+      // N4: when `auto` fell back to ModLens, keep WHY the native read failed —
+      // the native engine already scrubs the shot path and caps the text (160);
+      // the old audit line lost it entirely, so a native-only problem (no
+      // attachments service, model refuses images) was indistinguishable from a
+      // ModLens problem.
+      ...(screenVision.nativeError === undefined ? {} : { nativeError: screenVision.nativeError }),
+      ...(screenVision.ok ? {} : { error: (screenVision.error ?? '').slice(0, 100) }),
+    });
+    return screen;
+  };
+
+  // spec ③ (2026-09-18): candidates are assembled by code — topic random 4 +
+  // chat newest-evidence 2, complemented, cap 6. Empty package = no model call
+  // at all (全空不投递), and since N2 no vision round either.
+  const offered = assembleCandidates(activeSeeds(loadPool(guard, seedsFilePath(paths.dataDir))));
+  if (offered.length === 0) {
+    // v1.6.3 闲着模式：素材池为空时，若开启 idleMode，用本跳 digest 的话题切面兜底，
+    // 仍复用投递链路（闸门已在上面通过）；未开启则照旧沉默。
+    if (policy.heartbeat.idleMode && bc.agent) {
+      const idleEntries = profileTopicEntries(loadProfile(guard, profileFilePath(paths.dataDir)), 3);
+      if (idleEntries.length > 0) {
+        // 兜底素材携带真实画像条目 id（2026-10-06）：seed_report 才能把"聊了画像"
+        // 记到具体条目上（旧 idle-N 伪 id 无处落账）。
+        const fallback: MaterialInput[] = idleEntries.map((e) => ({
+          id: e.id,
+          text: `${e.partition === 'projects' ? '进行中' : '兴趣'} ${e.topic}/${e.subTopic}: ${e.content}`.slice(0, 60),
+          used: 0,
+        }));
+        appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'idle_fallback', topics: fallback.length });
+        // 画像兜底同样携带"我在干嘛"（vision 成功时才有；失败不编造）。
+        const screen = await runScreenVision();
+        return deliverPackage(bc, fallback, {
+          seedIds: [],
+          doing: screen ? screen.windows.slice(0, 3).join('、').slice(0, 80) : undefined,
+        });
+      }
+    }
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'silent', reason: 'no candidates' });
+    noteBeat('silent', { reason: 'no candidates' });
+    return;
+  }
+  const screen = await runScreenVision();
+  const seedsTop = offered.map((s) => `${s.id}: ${s.text.slice(0, 50)}`).join('\n');
+  const staleLedger = scanPending(guard, ledgerFilePath(paths.dataDir), now).slice(0, 5)
+    .map((e) => `- ${e.text}（${e.date}）`).join('\n');
+
+  // ⑤a 反刍备料（2026-09-16 改版）：引擎室只备料，不决定说不说。
+  // 从素材池候选里挑 ≤3 条；D23 已简化（2026-11-08，账本 #7f7603）：JSON 只剩
+  // {seed_ids,doing}；「此刻说不说、说哪条」移给 ⑤b 的投递会话。
+  // 素材只从 activeSeeds 候选里挑，不从归档区捞。
+  const ruminationPrompt = buildRuminationPrompt({
+    digestTact: digest.tact,
+    digestTopic: digest.topic,
+    staleLedger,
+    candidates: seedsTop,
+    max: 3,
+    ...(screen ? { screen } : {}),
+  });
+  const raw = await (async () => {
+    try {
+      return await agentTurn(bc.deps, bc.agent!, ruminationPrompt, 'decision', IDLE_WAIT_TIMEOUT_MS, bc.signal);
+    } catch (e) {
+      // N18-a3 中2: a cancellation landing in the decision turn is NOT a
+      // timeout — booking it as decision_deferred + noteBeat('silent') made a
+      // cancelled beat close normally (status written, no beat_aborted line),
+      // the audit telling the opposite of what happened. Let it unwind.
+      if (bc.signal.aborted) throw e;
+      // A slow/hung decision turn used to kill the whole beat as beat_error
+      // (2026-09-19: `decision: whenIdle timeout` right after vision succeeded
+      // — most likely the model wandering off into web_search over the new
+      // screen description). Same graceful semantics as the expression turn:
+      // defer to the next beat, cancel the orphan turn so it stops burning
+      // tokens, and surface as silence rather than an error.
+      try {
+        (bc.agent as { cancel?: (cause: AgentCancelCause) => unknown }).cancel?.({ kind: 'hook', reason: 'heartbeat-orphan-turn' });
+      } catch { /* best effort */ }
+      appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+        event: 'decision_deferred', reason: String(e).slice(0, 160),
+      });
+      noteBeat('silent', { reason: '决策轮超时，素材留到下一跳' });
+      return null;
+    }
+  })();
+  if (raw === null) return;
+  let parsed: { seed_ids?: string[]; doing?: string };
+  try {
+    parsed = parseJsonBlock(raw) as typeof parsed;
+  } catch (e) {
+    if (looksLikeToolCallMarkup(raw)) {
+      appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+        event: 'decision_markup',
+        reason: 'tool-call markup as text',
+        length: raw.length,
+        flags: {
+          uff5c: raw.includes('\uFF5C'),
+          paramName: /parameter\s+name\s*=/.test(raw),
+        },
+      });
+      noteBeat('silent', { reason: '决策轮输出工具调用标记，素材留到下一跳' });
+      return;
+    }
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+      event: 'spoke_failed',
+      reason: 'unparseable decision output',
+      length: raw.length,
+      error: String(e).slice(0, 120),
+    });
+    noteBeat('spoke_failed', { reason: 'unparseable decision output' });
+    return;
+  }
+  // 一条素材都不合适 → 本轮不投递。
+  // H-04 / 拍板（2026-10-07）：⑤a 只备料，「此刻说不说、说哪条」由 ⑤b 的投递
+  // 会话决定 —— 决策轮返回的 `speak:false` 不再否决整包素材（旧行为与 2026-09-16
+  // 改版的设计意图正相反）。只有 seed_ids 缺失或为空才是"这轮真的没有可递的东西"。
+  // 事件同时从 `silent` 拆出来：主动沉默与"素材被丢掉"必须分得开，否则周报上的
+  // 沉默次数会把前者算成后者。
+  if (!Array.isArray(parsed.seed_ids) || parsed.seed_ids.length === 0) {
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+      event: 'expression_dropped',
+      why: 'no seed_ids from the decision turn',
+    });
+    noteDroppedStreak(paths.logsDir + '/heartbeat.jsonl', 'no seed_ids from the decision turn');
+    noteBeat('silent', { reason: 'no material' });
+    return;
+  }
+  // 素材 = seed_ids 映射回 activeSeeds（压缩过的 text 在此包就是给目标会话看的一条）。
+  const materials: MaterialInput[] = [];
+  for (const s of offered) {
+    if (parsed.seed_ids.includes(s.id)) {
+      materials.push({ id: s.id, text: s.text, used: s.used });
+      if (materials.length >= 3) break;
+    }
+  }
+  // 素材必须真有内容；一条都没有（seed_ids 匹配失败）→ 不投递。
+  if (materials.length === 0) {
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+      event: 'expression_dropped',
+      why: 'seed_ids matched no active material',
+      requested: parsed.seed_ids,
+    });
+    noteDroppedStreak(paths.logsDir + '/heartbeat.jsonl', 'seed_ids matched no active material');
+    noteBeat('silent', { reason: 'seed_ids matched no active material' });
+    return;
+  }
+  // ⑤b 表达轮：投递目标会话出声 + 归账 + 留痕（v1.6.3 抽出 deliverPackage，素材池与画像兜底共用）。
+  droppedStreak = 0; // H-04: a package made it out — the warning streak resets.
+  return deliverPackage(bc, materials, {
+    seedIds: parsed.seed_ids ?? [],
+    doing: (typeof parsed.doing === 'string' && parsed.doing.trim() && screen)
+      ? parsed.doing.trim().slice(0, 80)
+      : undefined,
+  });
+}
+
+/** H-04: consecutive beats whose material package was dropped before delivery.
+ *  Process-local on purpose — it only sharpens a warning, and losing the count
+ *  to a DSH restart is harmless (the audit trail keeps the history). */
+let droppedStreak = 0;
+const DROPPED_STREAK_ALERT = 3;
+
+/** H-04: escalate a dropped material package. The per-drop event is already
+ *  written by the caller (so a single drop is visible in its own right); this
+ *  only adds the "this is not a one-off any more" signal. */
+function noteDroppedStreak(auditFile: string, why: string): void {
+  droppedStreak += 1;
+  if (droppedStreak < DROPPED_STREAK_ALERT) return;
+  appendAuditLine(auditFile, { event: 'expression_dropped_streak', consecutive: droppedStreak, why });
+}
+
+/** H-02: the disposer drops the streak with the rest of the module state, so a
+ *  host reload can never inherit a half-counted snowball. */
+export function resetDroppedStreak(): void {
+  droppedStreak = 0;
+}
