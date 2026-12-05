@@ -129,61 +129,31 @@ export {
   silentAuditLine,
 } from './orchestrator/audit.js';
 
-/** Live-reschedule hook: the settings card may change the interval at runtime. */
-let reschedule: ((intervalMin: number) => void) | null = null;
-
-export function applyHeartbeatInterval(deps: OrchestratorDeps, intervalMin: number): void {
-  const v = Math.max(1, Math.min(1440, Math.floor(intervalMin)));
-  if (deps.policy.heartbeat.intervalMin === v) return;
-  deps.policy.heartbeat.intervalMin = v;
-  reschedule?.(v);
-  appendAuditLine(deps.paths.logsDir + '/heartbeat.jsonl', { event: 'interval_changed', intervalMin: v });
-}
-
-// ── focus mode (v2.1.0): module-level runtime pause ─────────────────────
-// Pausing the heartbeat used to mean editing the policy or stopping the
-// plugin. Focus mode is the quick lever: silence the beat for N minutes, it
-// comes back on its own. Nothing touches disk — the pause lives in this
-// module variable, so a restart (or a plugin reload, see the disposer)
-// clears it by construction. Skipped beats return before the notepad ordinal
-// and any agent acquisition, so they cost neither a daily slot nor tokens.
-
-let focusUntil = 0;
-
-/** The epoch-ms instant until which beats are silenced; 0 = not paused. */
-export function getFocusUntil(): number {
-  return focusUntil;
-}
-
-/** Silence the beat for N minutes (1–1440, like the interval). A later call
- *  replaces an earlier one. Returns the focusUntil instant. */
-export function pauseFocus(minutes: number): number {
-  const m = Math.max(1, Math.min(1440, Math.floor(minutes)));
-  focusUntil = Date.now() + m * 60_000;
-  return focusUntil;
-}
-
-/** Lift the pause immediately (RPC / CLI `focus off`). */
-export function resumeFocus(): void {
-  focusUntil = 0;
-}
-
-/** Local-wall-clock "HH:MM" of the pause end, for the status note. */
-export function formatFocusClock(until: number): string {
-  const d = new Date(until);
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
-/** The status-line note shown while the pause holds (≤30-char store invariant). */
-export function formatFocusNote(until: number): string {
-  return `专注模式 · 至 ${formatFocusClock(until)}`;
-}
-
-/** The pause decision as a pure read (unit-tested): the focusUntil instant when
- *  the pause holds at `now`, 0 when it does not. */
-export function focusPendingAt(now: number): number {
-  return now < focusUntil ? focusUntil : 0;
-}
+// Batch 3 / D3: focus mode and the interval scheduler moved into their own
+// modules. Re-export exactly what this module exported before, so the 30
+// external import sites keep resolving unchanged and the runtime export
+// surface stays identical.
+import { formatFocusNote, focusPendingAt, resetFocusUntil } from './orchestrator/focus.js';
+import {
+  clampJitterPct,
+  jitteredIntervalMs,
+  registerReschedule,
+  clearReschedule,
+} from './orchestrator/interval.js';
+export {
+  getFocusUntil,
+  pauseFocus,
+  resumeFocus,
+  formatFocusClock,
+  formatFocusNote,
+  focusPendingAt,
+} from './orchestrator/focus.js';
+export {
+  applyHeartbeatInterval,
+  DEFAULT_INTERVAL_JITTER_PCT,
+  clampJitterPct,
+  jitteredIntervalMs,
+} from './orchestrator/interval.js';
 
 // ── home-session rotation (2026-09-30 context-overflow death spiral) ─────
 // The home session grows unboundedly (every beat appends time injections,
@@ -2605,27 +2575,6 @@ export async function beat(deps: OrchestratorDeps, trigger: BeatTrigger = 'inter
   }
 }
 
-// ── interval jitter (v2.1.0) ────────────────────────────────────────────
-// A fixed setInterval hops with mechanical regularity. Each hop now redraws
-// its delay: interval × (1 + u), u uniform in [-p, +p]. The factory default
-// is ±20%; the floor keeps a large negative draw from crowding the beat.
-
-export const DEFAULT_INTERVAL_JITTER_PCT = 20;
-
-/** Clamp the jitter percentage into its configured range [0, 50]; a missing
- *  or invalid value falls back to the factory default (±20%). */
-export function clampJitterPct(v: unknown): number {
-  const n = typeof v === 'number' && Number.isFinite(v) ? v : DEFAULT_INTERVAL_JITTER_PCT;
-  return Math.max(0, Math.min(50, n));
-}
-
-/** Pure jitter draw (unit-tested): base × (1 + u), u uniform in [-p, +p],
- *  floored at one minute so the beat can never crowd itself. */
-export function jitteredIntervalMs(baseMs: number, jitterPct: number, rand: () => number = Math.random): number {
-  const u = (rand() * 2 - 1) * (clampJitterPct(jitterPct) / 100);
-  return Math.max(60_000, Math.round(baseMs * (1 + u)));
-}
-
 /** Start the timer (cordis-managed lifecycle). */
 export function startOrchestrator(deps: OrchestratorDeps): void {
   appendAuditLine(deps.paths.logsDir + '/heartbeat.jsonl', {
@@ -2664,10 +2613,10 @@ export function startOrchestrator(deps: OrchestratorDeps): void {
     firstScheduled = true;
     first = setTimeout(() => { void beat(deps, 'startup'); }, 15_000);
   };
-  reschedule = (intervalMin: number) => {
+  registerReschedule((intervalMin: number) => {
     scheduleRecurring(intervalMin);
     deps.ctx.logger.info('heartbeat: interval rescheduled to %s min', intervalMin);
-  };
+  });
   scheduleRecurring(deps.policy.heartbeat.intervalMin);
   scheduleFirst();
   // Host effect contract: fn runs immediately, returns the disposer.
@@ -2697,7 +2646,7 @@ export function startOrchestrator(deps: OrchestratorDeps): void {
       // instance. The host may reload the plugin on a config edit; whatever we
       // leave behind is then read as the NEW instance's own state (a cached
       // agent handle was the worst of them: the heartbeat just went quiet).
-      reschedule = null;
+      clearReschedule();
       agentPromise = null;
       beatToken += 1; // ⑤A: orphan any beat still unwinding
       beatAbort = null;
@@ -2709,7 +2658,7 @@ export function startOrchestrator(deps: OrchestratorDeps): void {
       deferredRetries = 0;
       // Focus mode is module state by design (restart/reload = resume), and
       // the schedule bookkeeping belongs to this instance alone.
-      focusUntil = 0;
+      resetFocusUntil();
       lastScheduled = null;
       clearTokenSaverWake();
       pausedSince = 0;
