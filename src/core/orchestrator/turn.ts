@@ -6,12 +6,12 @@
 // Leaf module: it may import node:fs and ../audit-log.js, ./abort.js,
 // ./session-view.js, ./audit.js, ./home/agent-runtime.js, ../material.js,
 // ../runtime.js, ../../seeds/report.js plus the type layer — never orchestrator.ts.
-// IDLE_WAIT_TIMEOUT_MS is exported because the beat loop and the other movers
-// keep passing it explicitly; the two neighbouring budgets it used to sit next
-// to (TURN_TIMEOUT_MS / EXPRESSION_IDLE_WAIT_MS) stay in orchestrator.ts.
-// orchestrator.ts imports the three names and re-exports the two public
-// functions so the 30 external import sites keep resolving unchanged and the
-// runtime export surface stays identical.
+// IDLE_WAIT_TIMEOUT_MS is exported because the phase runners (phases.ts /
+// expression.ts) keep passing it explicitly; EXPRESSION_IDLE_WAIT_MS is
+// private to delivery.ts, and TURN_TIMEOUT_MS was dead code removed in D11.
+// orchestrator.ts imports the two public functions and re-exports them so the
+// 30 external import sites keep resolving unchanged and the runtime export
+// surface stays identical.
 
 import fs from 'node:fs';
 import type {

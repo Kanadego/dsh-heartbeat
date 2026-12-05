@@ -88,7 +88,6 @@ export async function maintenancePhase(bc: BeatContext): Promise<void> {
   }
 }
 
-
 /** ② 采集相 */
 export async function collectPhase(bc: BeatContext): Promise<{ envFgProcess: string | null }> {
   throwIfAborted(bc.signal, 'collect');

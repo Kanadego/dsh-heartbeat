@@ -12,20 +12,10 @@
 //
 // Every beat is wrapped so the heartbeat can never take the host down.
 
-import { randomUUID } from 'node:crypto';
-import type { PathGuard } from './path-guard.js';
-import type { WorkspacePaths } from './paths.js';
-import type { Policy } from '../config/schema.js';
 import { appendAuditLine } from './audit-log.js';
-import { pickSpokenLine, type DeliveryVerdict, type SpokenKind } from './material.js';
 import { ensureRegistered } from '../notify/notify.js';
 
-import type {
-  OrchestratorDeps,
-  HostEvent,
-  HostSession,
-  LastBeat,
-} from './orchestrator/types.js';
+import type { OrchestratorDeps } from './orchestrator/types.js';
 import { DISPOSE_ABORT_TEXT } from './orchestrator/abort.js';
 
 // Batch 3 / D1: the type layer and the abort helpers moved into their own
@@ -41,11 +31,6 @@ export type {
   BeatTrigger,
 } from './orchestrator/types.js';
 export { BeatAbortedError, throwIfAborted, withTimeout, DISPOSE_ABORT_TEXT } from './orchestrator/abort.js';
-import {
-  looksPermanentResumeFailure,
-  selectedPresetId,
-} from './orchestrator/session-view.js';
-import { seedAuditSink } from './orchestrator/audit.js';
 
 // Batch 3 / D2: the session-view helpers and the audit attribution chain moved
 // into their own modules. Re-export exactly what this module exported before,
@@ -71,7 +56,7 @@ export {
 // modules. Re-export exactly what this module exported before, so the 30
 // external import sites keep resolving unchanged and the runtime export
 // surface stays identical.
-import { formatFocusNote, resetFocusUntil } from './orchestrator/focus.js';
+import { resetFocusUntil } from './orchestrator/focus.js';
 import {
   clampJitterPct,
   jitteredIntervalMs,
@@ -97,14 +82,7 @@ export {
 // the home session id) moved into its own leaf module. Re-export exactly what
 // this module exported before, so the 30 external import sites keep resolving
 // unchanged and the runtime export surface stays identical.
-import {
-  getLastBeat,
-  gateFilePath,
-  readBeatState,
-  writeBeatState,
-  homeSessionId,
-  resetLastBeat,
-} from './orchestrator/home/beat-state.js';
+import { resetLastBeat } from './orchestrator/home/beat-state.js';
 
 export { getLastBeat, gateFilePath, homeSessionId } from './orchestrator/home/beat-state.js';
 
@@ -126,8 +104,9 @@ export {
 // Re-export exactly what this module exported before, so the 30 external import
 // sites
 // keep resolving unchanged and the runtime export surface stays identical.
-// The four accessors for the two singletons are imported for the beat loop and
-// the disposer only — they are NOT re-exported.
+// The four singleton accessors live in agent-runtime.ts and are used by
+// beat.ts; this file imports only the two reset helpers below for the
+// disposer. None of them is re-exported.
 import {
   clearHomeRotatePending,
   clearAgentPromise,
@@ -176,8 +155,8 @@ export { looksLikeToolCallMarkup, parseJsonBlock } from './orchestrator/expressi
 // wander + refill wander) and the consolidation turn prefix moved into
 // phases.ts. Re-export exactly what this module exported before, so the 30
 // external import sites keep resolving unchanged and the runtime export
-// surface stays identical. The five phase entry points are imported for the
-// beat only and are NOT re-exported; wanderPrompt / runWanderTurn stay
+// surface stays identical. The phase entry points are imported by beat.ts
+// directly and are NOT re-exported here; wanderPrompt / runWanderTurn stay
 // internal to phases.ts.
 export { CONSOLIDATION_TURN_PREFIX } from './orchestrator/phases.js';
 
@@ -204,8 +183,6 @@ import {
 } from './orchestrator/beat.js';
 
 export { beat, TOKEN_SAVER_IDLE_SECONDS, TOKEN_SAVER_WAKE_MS } from './orchestrator/beat.js';
-
-const TURN_TIMEOUT_MS = 180_000;
 
 /**
  * H-67: strip thinking blocks and tool-call trailing tags, then take the last
