@@ -56,40 +56,39 @@ import {
   pruneWeeklyReports,
 } from '../weekly/report.js';
 
-export interface OrchestratorDeps {
-  ctx: {
-    agents: {
-      create(options: unknown): Promise<unknown>;
-      resume(options: unknown): Promise<unknown>;
-      roots(): unknown[];
-      get(id: string): unknown;
-    };
-    logger: { info(msg: string, ...a: unknown[]): void; warn(msg: string, ...a: unknown[]): void; error(msg: string, ...a: unknown[]): void };
-    effect(fn: () => unknown, label?: string): () => void;
-    /** Cordis service lookup (used for `agentDefaultModel`). */
-    get?(name: string): unknown;
-  };
-  paths: WorkspacePaths;
-  guard: PathGuard;
-  policy: Policy;
-  /** Agent preset the heartbeat agent joins (composition entry `agentPreset`). */
-  agentPreset?: string;
-  /** Awaited right before the preset mount: the plugin registers its preset at
-   * runtime (issue #2 — the composition must not name a host package), and the
-   * mount must not race that registration. Resolves at once when registration
-   * was skipped or the host has no registry API. */
-  presetRegistration?: () => Promise<void>;
-  /** Extra tool names the engine-room allow-list should include (config
-   * `extraTools`, comma-separated in the composition entry). Only names that
-   * actually exist in the global layer are applied. */
-  extraTools?: string[];
-  /** v2.4.0: legacy-host fallback for the engine-room person tools, wired by
-   * the plugin entry (index.ts owns `ctx.inject(['tools'])`). Called when
-   * scoped registration on the agent is unavailable (no ToolRuntime, register
-   * threw, or no disposer came back) — the fallback registers globally with a
-   * `when` home-session gate and audits `person_tool_when_unsupported`. */
-  personToolsFallback?: (why: string) => void;
-}
+import type {
+  OrchestratorDeps,
+  HostEvent,
+  HostSession,
+  AgentCancelCause,
+  HostAgent,
+  LastBeat,
+  HostImageAttachmentStore,
+  HostModelInfoSource,
+  BeatContext,
+  BeatTrigger,
+} from './orchestrator/types.js';
+import {
+  BeatAbortedError,
+  abortText,
+  throwIfAborted,
+  withTimeout,
+  DISPOSE_ABORT_TEXT,
+} from './orchestrator/abort.js';
+
+// Batch 3 / D1: the type layer and the abort helpers moved into their own
+// modules. Re-export exactly what this module exported before, so the 30
+// external import sites keep resolving unchanged and the runtime export
+// surface stays identical.
+export type {
+  OrchestratorDeps,
+  HostSession,
+  AgentCancelCause,
+  LastBeat,
+  TimeoutOpts,
+  BeatTrigger,
+} from './orchestrator/types.js';
+export { BeatAbortedError, throwIfAborted, withTimeout, DISPOSE_ABORT_TEXT } from './orchestrator/abort.js';
 
 /** Live-reschedule hook: the settings card may change the interval at runtime. */
 let reschedule: ((intervalMin: number) => void) | null = null;
@@ -168,43 +167,6 @@ export function looksPermanentResumeFailure(error: string): boolean {
     /refuses the transformed artifact/i,
     /session migration[^]*refus/i,
   ].some((re) => re.test(error));
-}
-
-interface HostEvent {
-  type: string;
-  data?: unknown;
-}
-
-/** The harness `Session` surface we depend on. `events` existed up to
- * 0.1.1-rc.2; 0.1.2-rc.1 removed it and exposes `snapshotEvents()` plus the
- * `seq` counter (event seqs are contiguous, so index == seq). */
-export interface HostSession {
-  id: string;
-  seq?: number;
-  snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): HostEvent[];
-  events?: HostEvent[];
-}
-
-/** Why a host turn was cancelled (issue #11). The host writes this into
- *  `turn/end.reason`; a null reason breaks history projection, so every
- *  cancellation carries one. The union mirrors the host's closed set
- *  (dsh-session types: user | parent | hook | disposed) — an unknown kind
- *  hits the host's assertNever and throws, so do not widen it. */
-export type AgentCancelCause =
-  | { kind: 'user' }
-  | { kind: 'parent' }
-  | { kind: 'hook'; reason: string }
-  | { kind: 'disposed' };
-
-interface HostAgent {
-  id: string;
-  session: HostSession;
-  /** Route the agent was constructed with. `model` is what the web profile's
-   * built-in `deployment:persona` (`... powered by the {{model}} model ...`)
-   * interpolates, so it must never be empty. */
-  options?: { provider?: string; model?: string; reasoningEffort?: string };
-  followup(message: unknown): unknown;
-  whenIdle(): Promise<void>;
 }
 
 /** Read a session's event log across harness versions. 0.1.2-rc.1 dropped
@@ -324,33 +286,6 @@ function clearBeatWatchdog(): void {
   }
 }
 
-/** ⑤A: a beat (or one of its phases) was cancelled — watchdog, host dispose, or
- *  a phase that blew its ceiling. Distinct from a failure: it is not an error to
- *  report, and it must not trigger home rotation or a retry ladder. */
-export class BeatAbortedError extends Error {
-  stage: string;
-  why: string;
-  constructor(stage: string, why: string) {
-    super(`${stage}: beat aborted (${why})`);
-    this.name = 'BeatAbortedError';
-    this.stage = stage;
-    this.why = why;
-  }
-}
-
-function abortText(signal: AbortSignal): string {
-  const reason = signal.reason as unknown;
-  if (typeof reason === 'string' && reason) return reason;
-  if (reason instanceof Error && reason.message) return reason.message;
-  return 'aborted';
-}
-
-/** Phase-boundary check (⑤A): cheap, and it is what makes cancellation actually
- *  stop work rather than only mark the beat as over. */
-export function throwIfAborted(signal: AbortSignal | undefined, stage: string): void {
-  if (signal?.aborted) throw new BeatAbortedError(stage, abortText(signal));
-}
-
 /** H-03: per-phase ceilings, so one wedged phase cannot eat the whole beat (the
  *  watchdog above is the last resort). Generous versus the normal path — the
  *  longest legitimate step is a single agent turn at IDLE_WAIT_TIMEOUT_MS. */
@@ -366,14 +301,6 @@ export function markHomeRotateIfOverflow(error: unknown): void {
   if (homeRotatePending === null && isContextOverflowError(String(error))) {
     homeRotatePending = `context overflow: ${String(error).slice(0, 120)}`;
   }
-}
-
-/** Latest beat outcome for the settings status card (RPC served). */
-export interface LastBeat {
-  at: string;
-  verdict?: 'spoke' | 'silent' | 'spoke_failed' | 'error';
-  text?: string;
-  reason?: string;
 }
 
 let lastBeat: LastBeat | null = null;
@@ -1088,12 +1015,6 @@ function terminalTurnError(events: HostEvent[], from: number): string | undefine
   return undefined;
 }
 
-/** #65e679: the abort reason the orchestrator disposer writes into the beat's
- *  signal. `agentTurn`'s onAbort matches on this exact text to surface a
- *  `disposed` cause (not `hook`) to the host — both sides must stay the same
- *  literal, so it lives in one constant. */
-export const DISPOSE_ABORT_TEXT = 'orchestrator disposed';
-
 /** Strict host message factory. Throws if dsh-llm is unavailable — we NEVER
  * splice hand-rolled messages: they lack message ids and corrupt the
  * persisted session (r5: SessionPersistenceCorruptionError root cause). */
@@ -1185,20 +1106,6 @@ export async function agentTurn(
   // (the summarization request overflows too). Rotate at the next beat.
   if (turnError) markHomeRotateIfOverflow(turnError);
   return '';
-}
-
-/** Structural face of the host's attachment service (`ctx.attachments` from
- *  @deepseek-ai/dsh-attachment): only the one call this plugin needs. The
- *  package is deliberately not a dependency here. */
-interface HostImageAttachmentStore {
-  saveImage(input: { data: Uint8Array; mediaType: 'image/jpeg'; name?: string }): Promise<unknown>;
-}
-
-/** Structural face of `ctx.llm`'s model resolution — only the modality probe.
- *  `signal` (N6) is forwarded so the probe can share the beat's cancellation:
- *  a host that ignores the extra argument is unaffected. */
-interface HostModelInfoSource {
-  resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<{ inputModalities?: readonly string[] } | undefined>;
 }
 
 /**
@@ -1329,51 +1236,6 @@ export async function nativeVisionTurn(
   return '';
 }
 
-export interface TimeoutOpts {
-  /** The beat's signal: when it fires the race rejects at once. */
-  signal?: AbortSignal;
-  /** Abort this on a ceiling hit (⑤A: a timed-out phase must not keep running
-   *  beside the next beat — its subprocesses and turns are cancelled with it). */
-  cancelBeat?: AbortController;
-  /** Runs when the signal fires, before the rejection settles (e.g. cancel the
-   *  agent turn the beat is waiting on). */
-  onAbort?: () => void;
-  /** Phase name for the error's `stage` when the human-readable `label` carries
-   *  extra detail (e.g. "expression" vs "expression: whenIdle timeout"). */
-  stage?: string;
-}
-
-export async function withTimeout<T>(p: Promise<T>, ms: number, label: string, opts: TimeoutOpts = {}): Promise<T> {
-  const { signal, cancelBeat, onAbort } = opts;
-  const stage = opts.stage ?? label;
-  if (signal?.aborted) {
-    onAbort?.();
-    throw new BeatAbortedError(stage, abortText(signal));
-  }
-  let timer: NodeJS.Timeout | undefined;
-  let listener: (() => void) | undefined;
-  const guard = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const why = `timeout after ${Math.round(ms / 1000)}s`;
-      if (cancelBeat && !cancelBeat.signal.aborted) cancelBeat.abort(why);
-      reject(new BeatAbortedError(stage, why));
-    }, ms);
-    if (signal) {
-      listener = () => {
-        onAbort?.();
-        reject(new BeatAbortedError(stage, abortText(signal)));
-      };
-      signal.addEventListener('abort', listener, { once: true });
-    }
-  });
-  try {
-    return await Promise.race([p, guard]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (listener && signal) signal.removeEventListener('abort', listener);
-  }
-}
-
 /** Tool-call markup leaked into assistant text is a deferred decision turn,
  * not a delivery failure. Any left brace vetoes the heuristic so malformed or
  * valid JSON keeps the normal parser path. */
@@ -1400,14 +1262,6 @@ export function parseJsonBlock(raw: string): unknown {
 }
 
 // ── phase implementations (§7) ──────────────────────────────────────────
-
-interface BeatContext {
-  deps: OrchestratorDeps;
-  agent: HostAgent | null;
-  now: number;
-  /** ⑤A: the beat's cancellation signal; every phase checks it at its boundaries. */
-  signal: AbortSignal;
-}
 
 /** Seed lifecycle audit sink (v1.9.0): pool mutations land in heartbeat.jsonl.
  *  A failed append must never break the beat. */
@@ -1498,16 +1352,6 @@ async function collectPhase(bc: BeatContext): Promise<{ envFgProcess: string | n
  * new user messages since the stored cursor into the profile inbox (pointer +
  * first sentence only, ≤ observe.maxChars; plugin-injected messages skipped).
  */
-/**
- * H-05: cursors hold HOST EVENT SEQS, not array indices into a snapshot.
- * `snapshotEvents(fromSeq)` filters by seq, so the cursor survives the host's
- * auto-compaction (the old index-based cursor silently pointed at the wrong
- * rows once the log was rewritten). Files written before this change carry no
- * `version` key and are discarded wholesale — the next beat re-scans each
- * session once from seq 0, and `dedupeItems` absorbs the overlap.
- */
-interface CursorFile { version: 2; sessions: Record<string, number> }
-
 export function loadCursors(file: string): { sessions: Record<string, number>; discardedLegacy: boolean } {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { version?: unknown; sessions?: unknown };
@@ -2792,12 +2636,6 @@ export async function userActiveInBoundSessions(deps: OrchestratorDeps): Promise
     return false;
   }
 }
-
-/** Why this beat started (v2.0.0 心事匣). Only the ordinals care: `startup` is
- *  the 15s beat after a DSH boot, which must not consume a beat ordinal — a
- *  restart would otherwise age every note by one beat for no reason. The other
- *  three are real beats and count like any interval tick. */
-export type BeatTrigger = 'startup' | 'interval' | 'retry' | 'wake';
 
 export async function beat(deps: OrchestratorDeps, trigger: BeatTrigger = 'interval'): Promise<void> {
   // Focus mode (v2.1.0): the cheapest possible exit — before the single-flight
