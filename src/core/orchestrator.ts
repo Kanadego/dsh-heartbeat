@@ -1374,6 +1374,14 @@ export async function withTimeout<T>(p: Promise<T>, ms: number, label: string, o
   }
 }
 
+/** Tool-call markup leaked into assistant text is a deferred decision turn,
+ * not a delivery failure. Any left brace vetoes the heuristic so malformed or
+ * valid JSON keeps the normal parser path. */
+export function looksLikeToolCallMarkup(raw: string): boolean {
+  if (raw.includes('{')) return false;
+  return raw.includes('\uFF5C') || /parameter\s+name\s*=/.test(raw);
+}
+
 /** Parse the model's JSON object, tolerating the shapes a chat model actually
  * emits: ```json fences, prose before/after, or a repeated object. Scan every
  * brace-bounded candidate (left edge ascending, right edge descending) and take
@@ -2546,7 +2554,25 @@ async function expressionPhases(bc: BeatContext): Promise<void> {
   try {
     parsed = parseJsonBlock(raw) as typeof parsed;
   } catch (e) {
-    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'spoke_failed', reason: 'unparseable decision output', error: String(e).slice(0, 120) });
+    if (looksLikeToolCallMarkup(raw)) {
+      appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+        event: 'decision_markup',
+        reason: 'tool-call markup as text',
+        length: raw.length,
+        flags: {
+          uff5c: raw.includes('\uFF5C'),
+          paramName: /parameter\s+name\s*=/.test(raw),
+        },
+      });
+      noteBeat('silent', { reason: '决策轮输出工具调用标记，素材留到下一跳' });
+      return;
+    }
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+      event: 'spoke_failed',
+      reason: 'unparseable decision output',
+      length: raw.length,
+      error: String(e).slice(0, 120),
+    });
     noteBeat('spoke_failed', { reason: 'unparseable decision output' });
     return;
   }

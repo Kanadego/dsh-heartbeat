@@ -500,6 +500,8 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 
 失败型回合不会进入 `silent`，而是进入 `spoke_failed`。常见原因包括目标回合被阻断、失败、中止、达到 token 上限、分叉、回合结束状态未知，以及非中文输出被丢弃。
 
+决策轮输出若呈工具调用标记形状（无左花括号，且含全角竖线或 `parameter name=`），单独记 `decision_markup`，按延后/沉默处理，不记 `spoke_failed`，也不计入周报普通 `silent` 计数；审计只保留输出长度与两个形态标志，不记录正文或参数值。
+
 #### C. 投递、报账与陪伴会话
 
 | 事件                                                                       | 含义                             |
@@ -521,6 +523,7 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 | `spoken_mismatch`                                                          | 报账口径与正文事实不符           |
 | `conclude_silent_requested` / `conclude_silent_failed`                     | 静默收尾请求结果                 |
 | `decision_deferred`                                                        | 决策轮超时                       |
+| `decision_markup`                                                          | 决策轮输出工具调用标记，延后处理 |
 | `expression_dropped` / `expression_dropped_streak`                         | 素材丢弃与连续告警               |
 | `idle_fallback`                                                            | 空包走画像话题兜底               |
 | `notepad_blocked` / `notepad_dropped`                                      | 心事匣越权拒绝 / 旧便签丢弃      |
@@ -636,13 +639,14 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 | `session_skipped` | `sessionId`、`reason` | 确认归档、子代理或坏会话 |
 | `binding_auto_removed` / `binding_auto_remove_failed` | `sessionId`、`reason`、`error?` | 确认自动摘绑 |
 | `no_deliver_target` | `targets` | 查看被拒绝的绑定目标 |
-| `spoke_deferred` / `spoke_failed` | `reason` | 区分忙碌延后与真正失败 |
+| `spoke_deferred` / `spoke_failed` | `reason`、`length?`（仅 `spoke_failed`） | 区分忙碌延后与真正失败，失败行附输出长度 |
 | `report_missing` | `offered` | 确认漏报账 |
 | `report_read_failed` | `error` | 定位报账环读取失败 |
 | `report_rejected` | `reason`、`deliveryId`、`currentDeliveryId?` | 区分编号不符、重复、锁超时、写失败 |
 | `spoken_mismatch` | `reported`、`actual` | 对账 Agent 自报与正文事实 |
 | `conclude_silent_requested` / `conclude_silent_failed` | `deliveryId`、`reason`、`error?` | 确认静默收尾请求 |
 | `decision_deferred` | `reason` | 定位决策轮超时 |
+| `decision_markup` | `length`、`flags.uff5c`、`flags.paramName` | 识别工具调用标记形状，不记录正文 |
 | `expression_dropped` / `expression_dropped_streak` | `why`、`requested?`、`consecutive` | 定位素材丢弃 |
 | `notepad_blocked` | `sessionId` | 确认心事匣越权 |
 | `notepad_dropped` | `beatNo` | 确认旧便签丢弃 |
