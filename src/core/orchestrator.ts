@@ -155,6 +155,22 @@ export {
   jitteredIntervalMs,
 } from './orchestrator/interval.js';
 
+// Batch 3 / D4: the beat-state persistence (last-beat verdict, gate.json and
+// the home session id) moved into its own leaf module. Re-export exactly what
+// this module exported before, so the 30 external import sites keep resolving
+// unchanged and the runtime export surface stays identical.
+import {
+  getLastBeat,
+  noteBeat,
+  gateFilePath,
+  readBeatState,
+  writeBeatState,
+  homeSessionId,
+  resetLastBeat,
+} from './orchestrator/home/beat-state.js';
+
+export { getLastBeat, gateFilePath, homeSessionId } from './orchestrator/home/beat-state.js';
+
 // ── home-session rotation (2026-09-30 context-overflow death spiral) ─────
 // The home session grows unboundedly (every beat appends time injections,
 // observation summaries and consolidation prompts that carry the whole
@@ -244,39 +260,7 @@ export function markHomeRotateIfOverflow(error: unknown): void {
   }
 }
 
-let lastBeat: LastBeat | null = null;
-
-export function getLastBeat(): LastBeat | null {
-  return lastBeat;
-}
-
-function noteBeat(verdict: NonNullable<LastBeat['verdict']>, detail?: { text?: string; reason?: string }): void {
-  lastBeat = { at: new Date().toISOString(), verdict, ...detail };
-}
-
-/** The home-session record (machine-local): which session the beat speaks from. */
-export function gateFilePath(paths: WorkspacePaths): string {
-  return path.join(paths.dataDir, 'gate.json');
-}
-
-function readBeatState(guard: PathGuard, paths: WorkspacePaths): { sessionId?: string } {
-  try {
-    return JSON.parse(loadEncryptedText(guard, gateFilePath(paths)) ?? '{}') as { sessionId?: string };
-  } catch {
-    return {};
-  }
-}
-
-function writeBeatState(guard: PathGuard, paths: WorkspacePaths, state: { sessionId?: string }): void {
-  saveEncryptedText(guard, gateFilePath(paths), JSON.stringify(state, null, 2));
-}
-
 // ── home session: shared by the RPC endpoint and the CLI (H-09 / H-45) ──
-
-/** The id of the session the beat currently speaks from, or null. */
-export function homeSessionId(guard: PathGuard, paths: WorkspacePaths): string | null {
-  return readBeatState(guard, paths).sessionId ?? null;
-}
 
 /**
  * H-09 / H-45: release the home session. The RPC `bindings.remove` and the CLI
@@ -2653,7 +2637,7 @@ export function startOrchestrator(deps: OrchestratorDeps): void {
       beating = false;
       beatCancel = undefined;
       homeRotatePending = null;
-      lastBeat = null;
+      resetLastBeat();
       droppedStreak = 0;
       deferredRetries = 0;
       // Focus mode is module state by design (restart/reload = resume), and
