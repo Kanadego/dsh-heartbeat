@@ -62,6 +62,11 @@ export const MIGRATE_FILES = [
   // v1.9.0: persona report log + topic preference stats
   'seed_report.jsonl',
   'preference.json',
+  // v2.5.0 (DESIGN-NEXT §7 / §9-F26): the in-flight project projection travels
+  // with the memory (project ids + renewal times). Name only — the owning
+  // module (profile/projects.ts) is committed separately and is not imported
+  // here. H-19 keeps this list paired with BURN_LIST (burn-list.ts).
+  'projects-state.json',
 ];
 
 /** HB-18: an import writes with the user's privileges inside data/, so the set

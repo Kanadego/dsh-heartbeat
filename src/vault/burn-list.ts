@@ -76,6 +76,11 @@ export const BURN_LIST: BurnTarget[] = [
   { file: 'cursors.json', note: '观察游标（会话事件位点）' },
   { file: 'seed_report.jsonl', note: '投递报账日志（加密）' },
   { file: 'preference.json', note: '话题偏好统计' },
+  // v2.5.0 (DESIGN-NEXT §7 / §9-F26): the in-flight project projection carries
+  // project ids and renewal times — it is memory even though it holds no prose,
+  // and a burn that left it behind would leave "what the user was working on"
+  // readable. H-19 pairs it with MIGRATE_FILES (migrate.ts) — add both or red.
+  { file: 'projects-state.json', note: '进行中项目状态投影（加密；含项目 ID 与续期时间）' },
   { dir: 'weekly', note: '周报（画像与素材散文）' },
   { dir: 'tmp', note: '解锁临时文件（崩溃残留的解密明文是最该烧的东西）' },
   { dir: 'logs', note: '审计与决策日志' },

@@ -821,8 +821,12 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
 // that: settings, seeds, weekly reports and audit logs are not profile data and
 // stay (burn is the tool for a full shred). Shredding remains burn's job — wipe
 // is a delete, not a destroy.
+//
+// v2.5.0 (DESIGN-NEXT §7 / §9-F26): the project state projection holds no
+// persona prose, but it does carry in-flight project ids and renewal times —
+// rebuildable memory about the user, so it wipes with the rest.
 
-const WIPE_FILES = ['profile.json', 'profile_inbox.jsonl', 'profile_journal.jsonl', SNAPSHOT_FILE];
+const WIPE_FILES = ['profile.json', 'profile_inbox.jsonl', 'profile_journal.jsonl', SNAPSHOT_FILE, 'projects-state.json'];
 const WIPE_PATTERNS: RegExp[] = [
   /^profile_journal\.archive-/,
   // v2.4.0: the dated snapshot archives (profile/snapshot.ts) are restore
