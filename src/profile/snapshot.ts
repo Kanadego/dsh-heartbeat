@@ -10,6 +10,15 @@
 // (default 30). The canonical profile_snapshot.json keeps its name and its
 // role as replayJournal's basepoint — replay semantics are untouched.
 //
+// v2.5.0 (DESIGN-NEXT §7 / §9-F26): each fold also carries a PROJECT STATE
+// BASELINE — the raw content of `projects-state.json` at fold time — under the
+// optional `projects` field of the snapshot payload. It is a snapshot-only
+// projection ("what was in flight when this fold happened"), never a second
+// source of truth: a snapshot without the field is legal (old snapshots, and
+// any fold where the file was absent/malformed) and means "no baseline".
+// The reader below is deliberately defensive — a broken project state must
+// never be able to fail a fold.
+//
 // Safety: replayJournal (store.ts) is the single authority reader and already
 // understands snapshot → archives → live journal, so verify/rebuild keep
 // working across rotations with no special-casing.
@@ -20,7 +29,7 @@ import { appendAuditLine } from '../core/audit-log.js';
 import type { PathGuard } from '../core/path-guard.js';
 import { USER_POLICY_FILE } from '../config/load.js';
 import { localDayKey } from '../core/time-window.js';
-import { saveJson } from '../vault/vault.js';
+import { loadJson, saveJson } from '../vault/vault.js';
 import {
   journalFilePath,
   replayJournal,
@@ -52,6 +61,29 @@ const RETENTION_MAX_DAYS = 3650;
 
 const DAY_MS = 86_400_000;
 
+/** dataDir-relative name of the persisted project state (DESIGN-NEXT §7 /
+ *  §9-F26). The owning module (profile/projects.ts) is committed separately and
+ *  may not exist in every work tree, so this file matches the NAME only and
+ *  never imports it — a fold must not depend on that module being present. */
+const PROJECTS_STATE_FILE = 'projects-state.json';
+
+/** Project-state baseline for one fold: the raw JSON object stored under
+ *  `projects-state.json`, or null when there is no usable state.
+ *
+ *  Defensive on purpose (DESIGN-NEXT §7: a fold must never fail because the
+ *  project state is broken): a missing file, an undecryptable container, a
+ *  parse failure, or content that is not a plain object all collapse to null,
+ *  and the snapshot is written without the `projects` field. */
+function readProjectsStateRaw(guard: PathGuard, dataDir: string): unknown | null {
+  try {
+    const raw = loadJson<unknown>(guard, path.join(dataDir, PROJECTS_STATE_FILE));
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    return raw;
+  } catch {
+    return null; // damaged container / guard refusal — "no baseline", not a fold failure
+  }
+}
+
 /** profile.retentionDays from the USER policy layer (data/settings/policy.json)
  *  — the Policy type deliberately does not carry it, so this reads the layer
  *  directly instead of forcing a key through the schema. Tolerant by design:
@@ -81,6 +113,9 @@ export interface SnapshotReport {
   liveRemaining?: number;
   /** Dated archive copy written for this fold (restore point). */
   snapshotArchive?: string;
+  /** Whether this fold carried a project-state baseline (v2.5.0). False when
+   *  projects-state.json was absent or unreadable — the fold still succeeds. */
+  projectsBaseline?: boolean;
 }
 
 /** How far the live journal is from the snapshot threshold. */
@@ -96,7 +131,8 @@ export function snapshotDue(guard: PathGuard, dataDir: string, threshold = SNAPS
 }
 
 /** Fold the live journal into a snapshot and shard the folded records into an
- *  archive file. Also writes the dated snapshot archive (the restore point)
+ *  archive file (plus a project-state baseline when one exists). Also writes
+ *  the dated snapshot archive (the restore point)
  *  and collapses same-day archives to this one. Returns a report; never throws
  *  on missing data (nothing to fold is a no-op, reported as such). */
 export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.now()): SnapshotReport {
@@ -114,11 +150,21 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
   // already inside the accumulated view; the live tail is what we fold.
   const replayed = replayJournal(guard, dataDir);
   const lastTs = lastRecordTs(raw) ?? new Date(now).toISOString();
-  const snapshot: ProfileSnapshot = {
+  // Project-state baseline (v2.5.0): folded in alongside the profile doc so a
+  // restore point describes the WHOLE memory of that moment, not just the
+  // persona. Absent/unreadable state simply omits the field (see
+  // readProjectsStateRaw) — the two saveJson calls below share this object, so
+  // the canonical file and the dated archive can never disagree.
+  // `projects` is an OPTIONAL EXTRA on the payload, not part of ProfileSnapshot
+  // (the type lives in store.ts, which this change does not touch); readers
+  // that only know the interface ignore it, and a snapshot without it is legal.
+  const projectsRaw = readProjectsStateRaw(guard, dataDir);
+  const snapshot: ProfileSnapshot & { projects?: unknown } = {
     version: 1,
     baselineTs: lastTs,
     recordsFolded: replayed.records,
     doc: replayed.doc,
+    ...(projectsRaw === null ? {} : { projects: projectsRaw }),
   };
   saveJson(guard, snapshotFilePath(dataDir), snapshot);
 
@@ -165,6 +211,7 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
     archiveFile,
     liveRemaining: 0,
     snapshotArchive: archiveName,
+    projectsBaseline: projectsRaw !== null,
   };
 }
 
