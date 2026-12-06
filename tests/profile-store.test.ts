@@ -329,3 +329,112 @@ test('HB-21: wipe removes everything the profile can be rebuilt from', () => {
   rebuildProfile(guard, dataDir, {});
   assert.equal(loadProfile(guard, profileFilePath(dataDir)).partitions.interest!.entries.length, 0);
 });
+
+// ── batch4 s2: journal-first ordering + projection failure tolerance ───────
+
+/** Make the projection path unusable on every platform: a directory cannot be
+ *  replaced by the atomic rename saveJson publishes with. Not a module mock —
+ *  the real write path runs and fails on its own. */
+const breakProjection = (dataDir: string): void => {
+  fs.mkdirSync(profileFilePath(dataDir), { recursive: true });
+};
+
+const journalLines = (dataDir: string): string[] => {
+  const file = journalFilePath(dataDir);
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() !== '');
+};
+
+test('batch4-s2: projection write failure still lands the journal and does not throw', () => {
+  const dataDir = workspace().dataDir;
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  breakProjection(dataDir);
+  assert.equal(fs.statSync(profileFilePath(dataDir)).isDirectory(), true);
+  const seen: unknown[] = [];
+  const outcome = persistWithJournal(guard, dataDir, doc,
+    { runId: 'proj-fail', applied: r.applied, rejected: r.rejected, entries: r.entries },
+    { onProjectionError: (e) => { seen.push(e); } });
+  assert.equal(outcome.journalAppended, true);
+  assert.equal(outcome.projectionWritten, false);
+  assert.equal(seen.length, 1, 'the projection-failure sink must fire exactly once');
+  const lines = journalLines(dataDir);
+  assert.equal(lines.length, 1, 'exactly one journal line, and it survived a dead projection');
+  const rec = JSON.parse(lines[0]!) as { v?: number; entries?: unknown[]; runId?: string };
+  assert.equal(rec.runId, 'proj-fail');
+  assert.equal(rec.v, 2);
+  assert.equal(Array.isArray(rec.entries), true);
+  assert.equal(rec.entries!.length, 1);
+});
+
+test('batch4-s2: the journal line is on disk even though the projection never got written', async () => {
+  // ordering judgement: with saveJson FIRST an unreachable projection throws
+  // before the append, so the journal stays empty and this assertion goes red.
+  const dataDir = workspace().dataDir;
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  breakProjection(dataDir);
+  persistWithJournal(guard, dataDir, doc,
+    { runId: 'order-first', applied: r.applied, rejected: r.rejected, entries: r.entries },
+    { onProjectionError: () => { /* swallowed on purpose */ } });
+  const lines = journalLines(dataDir);
+  assert.equal(lines.length, 1);
+  const rec = JSON.parse(lines[0]!) as { runId?: string };
+  assert.equal(rec.runId, 'order-first');
+  // and replay from that journal alone still rebuilds the entry the view lost
+  const { replayJournal } = await import('../src/profile/store.js');
+  const replayed = replayJournal(guard, dataDir);
+  assert.equal(replayed.doc.partitions.interest!.entries.length, 1);
+});
+
+test('batch4-s2: projection failure audits stable metadata only, never entry text', () => {
+  const dataDir = workspace().dataDir;
+  const marker = 'S2-PROJECTION-SECRET-MARKER-7f3c';
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp({ content: marker })], schema, policy, NOW);
+  assert.equal(r.applied.length, 1);
+  breakProjection(dataDir);
+  persistWithJournal(guard, dataDir, doc,
+    { runId: 'audit-run', applied: r.applied, rejected: r.rejected, entries: r.entries });
+  const auditFile = path.join(dataDir, 'logs', 'heartbeat.jsonl');
+  const lines = fs.readFileSync(auditFile, 'utf8').split('\n').filter((l) => l.trim() !== '');
+  const hits = lines.map((l) => JSON.parse(l) as Record<string, unknown>)
+    .filter((e) => e.event === 'profile_projection_write_failed');
+  assert.equal(hits.length, 1, 'a projection failure must leave exactly one audit line');
+  const entry = hits[0]!;
+  assert.equal(entry.runId, 'audit-run');
+  assert.equal(entry.journalAppended, true);
+  assert.equal(typeof entry.error, 'string');
+  assert.deepEqual(Object.keys(entry).sort(), ['error', 'event', 'journalAppended', 'runId', 'ts']);
+  // no entry body and no chat text may leak into the audit trail
+  assert.equal(JSON.stringify(entry).includes(marker), false);
+  assert.equal(fs.readFileSync(auditFile, 'utf8').includes(marker), false);
+});
+
+test('batch4-s2: a journal append failure still throws and leaves the projection unwritten', () => {
+  const dataDir = workspace().dataDir;
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  // the journal path is a directory: both the append and its mkdir-retry fail
+  fs.mkdirSync(journalFilePath(dataDir), { recursive: true });
+  assert.throws(() => persistWithJournal(guard, dataDir, doc,
+    { runId: 'journal-fail', applied: r.applied, rejected: r.rejected, entries: r.entries }));
+  assert.equal(fs.existsSync(profileFilePath(dataDir)), false,
+    'an unreachable journal must not leave a projection behind');
+});
+
+test('batch4-s2: a healthy write reports both halves and keeps verify/rebuild happy', () => {
+  const dataDir = workspace().dataDir;
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  const outcome = persistWithJournal(guard, dataDir, doc,
+    { runId: 'healthy', applied: r.applied, rejected: r.rejected, entries: r.entries });
+  assert.equal(outcome.journalAppended, true);
+  assert.equal(outcome.projectionWritten, true);
+  assert.equal(fs.existsSync(profileFilePath(dataDir)), true);
+  assert.equal(verifyProfile(guard, dataDir).ok, true);
+  const rebuilt = rebuildProfile(guard, dataDir, {});
+  assert.equal(rebuilt.ok, true);
+  assert.equal(loadProfile(guard, profileFilePath(dataDir)).partitions.interest!.entries.length, 1);
+});
+
