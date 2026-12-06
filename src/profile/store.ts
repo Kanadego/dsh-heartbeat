@@ -27,6 +27,7 @@ import {
 import { checkAddAgainstSchema, type ProfileSchema } from './schema.js';
 import { tryParseJournalRecord } from './shapes.js';
 import { matchFilesRecursive } from '../core/fs-walk.js';
+import { appendAuditLine } from '../core/audit-log.js';
 
 const DAY_MS = 86_400_000;
 
@@ -482,17 +483,37 @@ export function runDeterministicAging(
   return { volatileExpired, lowActivityMarked, entries };
 }
 
-/** Persist the materialized view atomically + append the journal record.
- *  A record carrying `entries` (every touched entry's final state) is written
- *  as v2 so replay is an upsert; a record without them stays v1 and replays
- *  permissively, so old journals keep working unchanged. */
+export interface PersistWithJournalResult {
+  /** The authoritative journal record really landed on disk. */
+  journalAppended: boolean;
+  /** The materialized view was rewritten after the journal append. */
+  projectionWritten: boolean;
+}
+
+export interface PersistWithJournalOpts {
+  /** Audit sink for a failed projection write; defaults to
+   *  `<dataDir>/logs/heartbeat.jsonl`. Tests use it to prove it fired. */
+  onProjectionError?: (e: unknown) => void;
+}
+
+/** Journal FIRST, projection second (DESIGN-NEXT §8 批次4 ④ / §9-F20).
+ *  The journal is the ONLY authority: a record carrying `entries` (every
+ *  touched entry's final state) is written as v2 so replay is an upsert; a
+ *  record without them stays v1 and replays permissively, so old journals keep
+ *  working unchanged.
+ *
+ *  Order matters: appending first means a journal failure leaves NO projection
+ *  behind (we throw — an authoritative write must never look successful), while
+ *  a projection failure after a successful append only loses the derived view,
+ *  which rebuild/verify regrow from the journal. That case audits and returns
+ *  instead of throwing: it must never block a beat. */
 export function persistWithJournal(
   guard: PathGuard,
   dataDir: string,
   doc: ProfileDoc,
   record: Omit<JournalRecord, 'ts'>,
-): void {
-  saveJson(guard, profileFilePath(dataDir), doc);
+  opts?: PersistWithJournalOpts,
+): PersistWithJournalResult {
   const v = record.entries === undefined ? undefined : JOURNAL_VERSION;
   const line = JSON.stringify({ ts: new Date().toISOString(), ...record, v });
   const journal = journalFilePath(dataDir);
@@ -502,6 +523,26 @@ export function persistWithJournal(
     fs.mkdirSync(dataDir, { recursive: true });
     fs.appendFileSync(guard.assert(journal), line + '\n', 'utf8');
   }
+  try {
+    saveJson(guard, profileFilePath(dataDir), doc);
+  } catch (e) {
+    // Stable metadata only — never entry content, never chat text.
+    const entry = {
+      event: 'profile_projection_write_failed',
+      runId: record.runId,
+      error: String(e).slice(0, 160),
+      journalAppended: true,
+    };
+    if (opts?.onProjectionError) {
+      try {
+        opts.onProjectionError(entry);
+      } catch { /* an audit sink must never break a beat */ }
+    } else {
+      appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), entry);
+    }
+    return { journalAppended: true, projectionWritten: false };
+  }
+  return { journalAppended: true, projectionWritten: true };
 }
 
 // ── journal replay (verify / rebuild, r2 §14) ───────────────────────────
