@@ -2,5 +2,25 @@
   "meta": {
     "title": "Heartbeat",
     "description": "Scheduled autonomous heartbeat: it keeps itself company, and now and then says something."
-  }
+  },
+  "section.projects": "Ongoing projects",
+  "projects.counts": "Active {active} / Dormant {dormant} / Closed {closed}",
+  "projects.unsupported": "This DSH version does not support the ongoing-projects view",
+  "projects.retry": "Retry",
+  "projects.showClosed": "Show closed",
+  "projects.hideClosed": "Hide closed",
+  "projects.emptyRows": "No ongoing projects",
+  "projects.status.active": "Active",
+  "projects.status.dormant": "Dormant",
+  "projects.status.closed": "Closed",
+  "projects.until": "Until {date}",
+  "projects.close": "Close",
+  "projects.closeConfirm": "Confirm close: {topic}",
+  "projects.wake": "Wake",
+  "projects.actionFailed": "Failed: {error}",
+  "config.group.projects": "Projects",
+  "config.group.projectsDesc": "Active window of ongoing projects: auto-dormant when due",
+  "config.projectsTtl": "Project active days",
+  "config.projectsTtlHint": "Default 14; auto-dormant when due, 1-60 days",
+  "config.projectsTtlInvalid": "Project active days must be an integer within 1-60; save blocked"
 }

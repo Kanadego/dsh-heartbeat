@@ -208,6 +208,14 @@ function isGhostAlpha(alpha) {
 let configValue = null;
 // configSetOk=false 时 config.set 一律失败（anyLeaf → result.ok !== true）。
 let configSetOk = false;
+// projects.list 的桩 fixture（批次5 s3）：null 时按未知端点处理（anyLeaf → 失败，旧宿主），
+// 非空时按 includeClosed 过滤 closed 行（与宿主 projects.list 同语义）。
+let projectsListValue = null;
+// 一次性延迟：>0 时「下一次」projects.list 桩响应延迟 N ms 再返回（rework R2 竞态：
+// 旧响应后到不许覆盖新列表）。只延迟一次——两笔都延迟则先后顺序不可控。
+let projectsListDelay = 0;
+// false 时 projects.close 桩失败（ok:false + error.message）——rework R5 行内错误用。
+let projectsCloseOk = true;
 // statusValue 非空时 status 端点返回正常数据（用于验证晚注册 connection 的状态卡）。
 let statusValue = null;
 // 手动闸门：statusHoldPending 让下一条 status 请求扣住不结算，releaseStatus 放行。
@@ -250,7 +258,7 @@ const focusSnap = (paused, clock) => ({
 });
 
 function makeCtx(opts) {
-  const state = { slotName: null, regOpts: null, regComp: null, injectErr: null, localeDicts: null, configGetCalls: 0, configSetCalls: 0, statusCalls: 0, focusStatusCalls: 0, focusActionCalls: 0, sawConfigGet: false, configSetArgs: [], focusActionArgs: [], focusStatusLast: null };
+  const state = { slotName: null, regOpts: null, regComp: null, injectErr: null, localeDicts: null, configGetCalls: 0, configSetCalls: 0, statusCalls: 0, focusStatusCalls: 0, focusActionCalls: 0, sawConfigGet: false, configSetArgs: [], focusActionArgs: [], focusStatusLast: null, projectsListCalls: 0, projectsListArgs: [], projectsCloseCalls: 0, projectsCloseArgs: [], projectsWakeCalls: 0, projectsWakeArgs: [] };
   const ctx = {
     get(name) {
       if (name === "locale" && opts.locale) {
@@ -346,6 +354,27 @@ function makeCtx(opts) {
                   }
                   return { ok: true, value: { paused: false, removed: true } };
                 }
+					if (endpoint === "projects.list") {
+						state.projectsListCalls += 1;
+						state.projectsListArgs.push({ includeClosed: request.includeClosed === true, limit: request.limit });
+						if (!projectsListValue) return anyLeaf;
+						const prows = projectsListValue.projects.filter((r) => request.includeClosed === true || r.status !== "closed");
+						const resp = { ok: true, value: { projects: prows, total: prows.length, counts: projectsListValue.counts } };
+						const delay = projectsListDelay;
+						projectsListDelay = 0;
+						return delay > 0 ? new Promise((res) => setTimeout(() => res(resp), delay)) : resp;
+					}
+					if (endpoint === "projects.close") {
+						state.projectsCloseCalls += 1;
+						state.projectsCloseArgs.push({ id: request.id });
+						if (!projectsCloseOk) return { ok: false, error: { message: "close 拒绝：演示错误" } };
+						return { ok: true, value: { id: request.id, status: "closed", closedBy: "rpc" } };
+					}
+					if (endpoint === "projects.wake") {
+						state.projectsWakeCalls += 1;
+						state.projectsWakeArgs.push({ id: request.id });
+						return { ok: true, value: { id: request.id, status: "active" } };
+					}
                 return anyLeaf;
               },
             },
@@ -1374,6 +1403,278 @@ for (const mode of ["focusFail", "focusThrow"]) {
   const extra = failures.splice(before);
   check(extra.length === 1 && extra[0].includes("未收敛") && extra[0].includes("D4 不收敛自测"), "N28-D4：不收敛的渲染必须让 settlePage 失败并带出原因，实际 " + JSON.stringify(extra));
 }
+
+
+// ── 批次5 s3：画像页「进行中项目」块 + 设置页 TTL ─────────────────
+// profile tab 的节点不在 hb-config scope 里，buttonsIn/engineInfo 收不到——
+// 这里带一个自己的全树收集器（遍历次序与 render 一致：函数组件就地重调）。
+function renderWalk(regComp) {
+  st.cursor = 0;
+  st.roundEffects = [];
+  const nodes = [];
+  const texts = [];
+  const walk = (n) => {
+    if (n === null || n === undefined) return;
+    if (Array.isArray(n)) { for (const c of n) walk(c); return; }
+    if (typeof n !== "object") { const s = textOf(n); if (s) texts.push(s); return; }
+    if (!n.$$el) { const s = textOf(n); if (s) texts.push(s); return; }
+    if (typeof n.type === "function") { walk(n.type(n.props)); return; }
+    nodes.push(n);
+    walk(n.props.children);
+  };
+  walk(React.createElement(regComp, { view: "page" }));
+  return { nodes, text: texts.join(" ") };
+}
+
+{
+  // ── s3-A：profile 挂载 + counts 概要 + includeClosed 开关 ──
+  projectsListValue = {
+    projects: [
+      { id: "p-active", status: "active", topic: "写作", subTopic: "周报", content: "每周五写周报并归档", activeUntil: "2026-12-20T00:00:00.000Z", closedAt: null, closedBy: null },
+      { id: "p-closed", status: "closed", topic: "整理", subTopic: "图库", content: "整理画师私藏图库", activeUntil: null, closedAt: "2026-12-01T00:00:00.000Z", closedBy: "rpc" },
+    ],
+    counts: { active: 1, dormant: 0, closed: 1 },
+  };
+  const b = boot({ connection: true, locale: false });
+  const m = await mountPage(b.state.regComp, "profile");
+  const text = m.out.text.join(" ");
+  check(!m.err, "s3-A: profile 挂载不抛错：" + (m.err && (m.err.message || m.err)));
+  check(b.state.projectsListCalls > 0, "s3-A: profile 挂载应发出 projects.list");
+  const a0 = b.state.projectsListArgs[0];
+  check(a0 && a0.limit === 20, "s3-A: projects.list limit=20，实际 " + JSON.stringify(a0));
+  check(a0 && a0.includeClosed === false, "s3-A: 首拉 includeClosed=false，实际 " + JSON.stringify(a0));
+  check(text.includes("活跃 1") && text.includes("休眠 0") && text.includes("已结案 1"), "s3-A: counts 概要一行，实际 " + JSON.stringify(text.slice(0, 220)));
+  check(text.includes("写作/周报"), "s3-A: 行头显示 topic/subTopic");
+  check(text.includes("每周五写周报并归档"), "s3-A: content 完整显示不截断");
+  check(text.includes("到期：2026-12-20"), "s3-A: activeUntil 显示「到期：YYYY-MM-DD」");
+  check(!text.includes("整理画师私藏图库"), "s3-A: 默认视图不含 closed 行，实际 " + JSON.stringify(text.slice(0, 220)));
+  const showBtn = renderWalk(b.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "显示已结案");
+  check(showBtn, "s3-A: 应有「显示已结案」开关");
+  let w2 = { nodes: [], text: "" };
+  if (showBtn) {
+    showBtn.props.onClick();
+    await settlePage(b.state.regComp, "s3-A toggle");
+    w2 = renderWalk(b.state.regComp);
+    check(w2.text.includes("整理画师私藏图库"), "s3-A: includeClosed 开后 closed 行可见");
+    check(b.state.projectsListArgs[b.state.projectsListArgs.length - 1].includeClosed === true, "s3-A: 开关后按 includeClosed=true 重拉");
+  }
+
+  // ── s3-B：结案二次确认 + 唤醒直发 ──
+  const closeCalls0 = b.state.projectsCloseCalls;
+  const closeBtn = w2.nodes.find((n) => n.type === "button" && textOf(n) === "结案");
+  check(closeBtn, "s3-B: active 行应有「结案」按钮");
+  let w3 = { nodes: [], text: "" };
+  if (closeBtn) {
+    closeBtn.props.onClick();
+    await settlePage(b.state.regComp, "s3-B confirm");
+    check(b.state.projectsCloseCalls === closeCalls0, "s3-B: 首次点击不发包（二次确认），实际 close 调用数 " + b.state.projectsCloseCalls);
+    w3 = renderWalk(b.state.regComp);
+    const confirmBtn = w3.nodes.find((n) => n.type === "button" && textOf(n).indexOf("确认结案：写作") === 0);
+    check(confirmBtn, "s3-B: 确认文案带 topic，实际按钮 " + JSON.stringify(w3.nodes.filter((n) => n.type === "button").map(textOf)));
+    if (confirmBtn) {
+      confirmBtn.props.onClick();
+      await settlePage(b.state.regComp, "s3-B close");
+      check(b.state.projectsCloseCalls === closeCalls0 + 1, "s3-B: 确认后发 projects.close");
+      check(b.state.projectsCloseArgs[b.state.projectsCloseArgs.length - 1].id === "p-active", "s3-B: close 带项目 id");
+    }
+  }
+  const wakeCalls0 = b.state.projectsWakeCalls;
+  const wakeBtn = renderWalk(b.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "唤醒");
+  check(wakeBtn, "s3-B: closed 行应有「唤醒」按钮");
+  if (wakeBtn) {
+    wakeBtn.props.onClick();
+    await settlePage(b.state.regComp, "s3-B wake");
+    check(b.state.projectsWakeCalls === wakeCalls0 + 1, "s3-B: 唤醒直接发 projects.wake");
+    check(b.state.projectsWakeArgs[b.state.projectsWakeArgs.length - 1].id === "p-closed", "s3-B: wake 带项目 id");
+    check(b.state.projectsListArgs.length >= 4, "s3-B: 操作成功后原地重拉列表，实际拉取数 " + b.state.projectsListArgs.length);
+  }
+}
+
+{
+  // ── s3-C：旧宿主（projects.list 失败）→ 不炸 + 不支持 + 重试 ──
+  projectsListValue = null;
+  const b = boot({ connection: true, locale: false });
+  const m = await mountPage(b.state.regComp, "profile");
+  check(!m.err, "s3-C: 旧宿主挂载不抛错：" + (m.err && (m.err.message || m.err)));
+  const text = m.out.text.join(" ");
+  check(text.includes("当前版本不支持"), "s3-C: 整块显示「不支持」文案，实际 " + JSON.stringify(text.slice(0, 220)));
+  check(!text.includes("加载中"), "s3-C: 失败后不应停在「加载中」");
+  const retryBtn = renderWalk(b.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "重试");
+  check(retryBtn, "s3-C: 应有重试按钮");
+  if (retryBtn) {
+    retryBtn.props.onClick();
+    await settlePage(b.state.regComp, "s3-C retry");
+    check(!renderWalk(b.state.regComp).text.includes("加载中"), "s3-C: 重试仍失败时不炸、不卡加载中");
+  }
+}
+
+{
+  // ── s3-D：设置页 TTL（input 1–60、越界拦截、合法载荷、旧宿主不带键）──
+  projectsListValue = null;
+  configValue = { intervalMin: 60, maxDailySend: 10, timeInjectMin: 25, statusbar: false, idleMode: false, tokenSaver: false, visionEngine: "", concludeSilentTurn: false, psyEnabled: false, quietStart: "01:30", quietEnd: "06:30", projectsTtlDays: 14 };
+  const b = boot({ connection: true, locale: false });
+  const m = await mountPage(b.state.regComp, "config");
+  const ttl = (m.out.scoped || []).find((n) => n.type === "input" && n.props && n.props["data-role"] === "projectsTtl");
+  check(ttl, "s3-D: 设置页应渲染「项目活跃天数」number input");
+  check(ttl && ttl.props.min === 1 && ttl.props.max === 60, "s3-D: input min=1 max=60");
+  check(ttl && ttl.props.value === 14, "s3-D: 默认显示 14，实际 " + JSON.stringify(ttl && ttl.props.value));
+  const setCalls0 = b.state.configSetCalls;
+  let out2 = null;
+  if (ttl) {
+    ttl.props.onChange({ target: { value: "61" } });
+    out2 = await settlePage(b.state.regComp, "s3-D 61");
+    const saveBtn2 = saveButton(out2);
+    check(saveBtn2, "s3-D: 应有保存按钮");
+    if (saveBtn2) {
+      saveBtn2.props.onClick();
+      out2 = await settlePage(b.state.regComp, "s3-D save61");
+      check(b.state.configSetCalls === setCalls0, "s3-D: 越界 61 应被前端拦截不发 config.set，实际调用数 " + b.state.configSetCalls);
+      check(out2.text.join(" ").includes("已拦截本次保存"), "s3-D: 越界拦截要给出行内提示，实际 " + JSON.stringify(out2.text.join(" ").slice(0, 240)));
+    }
+    const ttl2 = (out2.scoped || []).find((n) => n.type === "input" && n.props && n.props["data-role"] === "projectsTtl");
+    if (ttl2) {
+      ttl2.props.onChange({ target: { value: "30" } });
+      out2 = await settlePage(b.state.regComp, "s3-D 30");
+      const sb = saveButton(out2);
+      if (sb) {
+        sb.props.onClick();
+        out2 = await settlePage(b.state.regComp, "s3-D save30");
+        const last = b.state.configSetArgs[b.state.configSetArgs.length - 1];
+        check(b.state.configSetCalls === setCalls0 + 1, "s3-D: 合法 30 应发出 config.set");
+        check(last && last.projectsTtlDays === 30, "s3-D: config.set 载荷带 projectsTtlDays:30，实际 " + JSON.stringify(last && last.projectsTtlDays));
+      }
+    }
+  }
+  // 旧宿主：config.get 无 projectsTtlDays → 显示默认 14、保存载荷不带该键
+  configValue = { intervalMin: 60, maxDailySend: 10, timeInjectMin: 25, statusbar: false, idleMode: false, tokenSaver: false, visionEngine: "", concludeSilentTurn: false, psyEnabled: false, quietStart: "01:30", quietEnd: "06:30" };
+  const b2 = boot({ connection: true, locale: false });
+  await mountPage(b2.state.regComp, "config");
+  const w = await settlePage(b2.state.regComp, "s3-D oldhost");
+  const ttl3 = (w.scoped || []).find((n) => n.type === "input" && n.props && n.props["data-role"] === "projectsTtl");
+  check(ttl3 && ttl3.props.value === 14, "s3-D: 旧宿主显示默认 14，实际 " + JSON.stringify(ttl3 && ttl3.props.value));
+  const sbOld = saveButton(w);
+  if (sbOld) {
+    sbOld.props.onClick();
+    await settlePage(b2.state.regComp, "s3-D oldhost save");
+    const last2 = b2.state.configSetArgs[b2.state.configSetArgs.length - 1];
+    check(last2 && !("projectsTtlDays" in last2), "s3-D: 旧宿主保存载荷不带 projectsTtlDays 键");
+  }
+  projectsListValue = null;
+  configValue = null;
+}
+
+{
+  // ── s3-E：防御面钉子（rework R1–R8）──
+  // R1 缺字段行 / R6 counts 缺键 / R7 activeUntil null：fixture 只给最少字段。
+  projectsListValue = {
+    projects: [
+      { id: "p-min", status: "active" },   // 只有 id+status，topic/subTopic/content/activeUntil 全缺
+      { id: 42, status: "closed", topic: "数字", subTopic: "id", content: "数字id行", activeUntil: null },
+    ],
+    counts: {},   // counts 缺全部键
+  };
+  const bE = boot({ connection: true, locale: false });
+  const mE = await mountPage(bE.state.regComp, "profile");
+  const textE = mE.out.text.join(" ");
+  check(!mE.err, "s3-E: 缺字段行挂载不抛错：" + (mE.err && (mE.err.message || mE.err)));
+  check(textE.includes("—/—"), "R1: 缺字段行 topic/subTopic 显示「—」占位，实际 " + JSON.stringify(textE.slice(0, 240)));
+  check(!textE.includes("undefined/undefined") && !textE.includes("undefinedundefined"), "R1: 缺字段不裸出 undefined");
+  check(!textE.includes("到期：null") && !textE.includes("到期：undefined"), "R7: activeUntil null/缺键不裸出「到期：null/undefined」");
+  check(textE.includes("活跃 —") && textE.includes("休眠 —") && textE.includes("已结案 —"), "R6: counts 缺键兜「—」，实际 " + JSON.stringify(textE.slice(0, 240)));
+  check(!textE.includes("活跃 undefined"), "R6: counts 缺键不裸出 undefined");
+
+  // R4 closed 行按钮面 + R8 数字 id 唤醒归一：打开 includeClosed。
+  const showBtnE = renderWalk(bE.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "显示已结案");
+  if (showBtnE) {
+    showBtnE.props.onClick();
+    await settlePage(bE.state.regComp, "s3-E show");
+    const wE = renderWalk(bE.state.regComp);
+    const wakeBtnE = wE.nodes.find((n) => n.type === "button" && textOf(n) === "唤醒");
+    check(wakeBtnE, "R4: closed 行应有「唤醒」按钮");
+    const closeBtnsE = wE.nodes.filter((n) => n.type === "button" && textOf(n) === "结案");
+    check(closeBtnsE.length === 1, "R4: closed 行不得出现「结案」按钮（全表只应有 active 行 1 个），实际 " + closeBtnsE.length);
+    const wake0 = bE.state.projectsWakeCalls;
+    if (wakeBtnE) {
+      wakeBtnE.props.onClick();
+      await settlePage(bE.state.regComp, "s3-E wake");
+      const lastWake = bE.state.projectsWakeArgs[bE.state.projectsWakeArgs.length - 1];
+      check(bE.state.projectsWakeCalls === wake0 + 1, "R8: 数字 id 行唤醒发出 projects.wake");
+      check(lastWake && lastWake.id === "42", "R8: wake 的 id 做 String 归一（42→\"42\"），实际 " + JSON.stringify(lastWake && lastWake.id));
+    }
+
+    // R2 迟到响应：一次性延迟桩。点「隐藏已结案」（该笔延迟 80ms）→ 立即点
+    // 「显示已结案」（立即返回）→ 旧响应（inc=false，无 closed 行）后到，守卫应丢弃。
+    projectsListValue = {
+      projects: [
+        { id: "p-a", status: "active", topic: "新数据", subTopic: "列表", content: "新数据列表行", activeUntil: "2026-12-25T00:00:00.000Z" },
+        { id: "p-c", status: "closed", topic: "旧closed", subTopic: "行", content: "旧closed行内容", activeUntil: null },
+      ],
+      counts: { active: 1, dormant: 0, closed: 1 },
+    };
+    projectsListDelay = 80;
+    const hideBtnR = renderWalk(bE.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "隐藏已结案");
+    if (hideBtnR) {
+      hideBtnR.props.onClick();   // inc=false → 延迟 80ms 的旧响应
+      const showBtnR = renderWalk(bE.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "显示已结案");
+      if (showBtnR) {
+        showBtnR.props.onClick(); // inc=true → 立即响应（新列表）
+        await sleep(150);         // 让延迟的旧响应落地
+        await settlePage(bE.state.regComp, "s3-E race");
+        const wR = renderWalk(bE.state.regComp);
+        check(wR.text.includes("旧closed行内容"), "R2: 迟到的旧响应不得覆盖新列表（最终应是 includeClosed=true 的结果），实际 " + JSON.stringify(wR.text.slice(0, 240)));
+      }
+    }
+
+    // R3 二次拉取失败：fixture 已切走（null），再点开关 → listErr 错误行 + 重试。
+    projectsListValue = null;
+    const listCallsR = bE.state.projectsListCalls;
+    const toggleBtnR = renderWalk(bE.state.regComp).nodes.find((n) => n.type === "button" && (textOf(n) === "隐藏已结案" || textOf(n) === "显示已结案"));
+    if (toggleBtnR) {
+      toggleBtnR.props.onClick();
+      await settlePage(bE.state.regComp, "s3-E relist-fail");
+      const wF = renderWalk(bE.state.regComp);
+      check(bE.state.projectsListCalls === listCallsR + 1, "R3: 开关触发的重拉确实发出");
+      check(wF.text.includes("加载失败"), "R3: 二次拉取失败显示错误行，实际 " + JSON.stringify(wF.text.slice(0, 240)));
+      const retryListBtn = wF.nodes.find((n) => n.type === "button" && textOf(n) === "重试");
+      check(retryListBtn, "R3: 二次失败应有重试按钮");
+      check(!wF.text.includes("当前版本不支持"), "R3: 已加载后的失败不应整块降级");
+      if (retryListBtn) {
+        retryListBtn.props.onClick();
+        await settlePage(bE.state.regComp, "s3-E retry-fail");
+        const wG = renderWalk(bE.state.regComp);
+        check(wG.text.includes("加载失败") && wG.nodes.some((n) => n.type === "button" && textOf(n) === "重试"), "R3: 重试仍失败时错误行与重试按钮仍在且不炸");
+      }
+    }
+  }
+
+  // R5 行内红字 actionErr：close 失败 → 行内 error.message。
+  projectsCloseOk = false;
+  projectsListValue = {
+    projects: [{ id: "p-x", status: "dormant", topic: "休眠", subTopic: "项目", content: "休眠项目行", activeUntil: "2026-12-25T00:00:00.000Z" }],
+    counts: { active: 0, dormant: 1, closed: 0 },
+  };
+  const bF = boot({ connection: true, locale: false });
+  const mF = await mountPage(bF.state.regComp, "profile");
+  const closeBtnF = renderWalk(bF.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "结案");
+  check(closeBtnF, "R5: dormant 行应有「结案」按钮");
+  if (closeBtnF) {
+    closeBtnF.props.onClick();
+    await settlePage(bF.state.regComp, "s3-E confirm");
+    const confirmBtnF = renderWalk(bF.state.regComp).nodes.find((n) => n.type === "button" && textOf(n) === "确认结案：休眠");
+    check(confirmBtnF, "R5: 确认态按钮出现");
+    if (confirmBtnF) {
+      confirmBtnF.props.onClick();   // 发 close → 桩失败
+      await settlePage(bF.state.regComp, "s3-E close-fail");
+      const wH = renderWalk(bF.state.regComp);
+      check(wH.text.includes("close 拒绝：演示错误"), "R5: 操作失败行内红字带 error.message，实际 " + JSON.stringify(wH.text.slice(0, 260)));
+    }
+  }
+
+  projectsCloseOk = true;
+  projectsListDelay = 0;
+  projectsListValue = null;
+}
+
 
 if (failures.length) {
   console.log(JSON.stringify({ ok: false, failures }, null, 2));

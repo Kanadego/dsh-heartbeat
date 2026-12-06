@@ -2,5 +2,25 @@
   "meta": {
     "title": "心跳",
     "description": "定时自主心跳：自己在场待着，偶尔冒个泡。"
-  }
+  },
+  "section.projects": "进行中项目",
+  "projects.counts": "活跃 {active} ／ 休眠 {dormant} ／ 已结案 {closed}",
+  "projects.unsupported": "当前版本不支持进行中项目视图",
+  "projects.retry": "重试",
+  "projects.showClosed": "显示已结案",
+  "projects.hideClosed": "隐藏已结案",
+  "projects.emptyRows": "暂无进行中项目",
+  "projects.status.active": "活跃",
+  "projects.status.dormant": "休眠",
+  "projects.status.closed": "已结案",
+  "projects.until": "到期：{date}",
+  "projects.close": "结案",
+  "projects.closeConfirm": "确认结案：{topic}",
+  "projects.wake": "唤醒",
+  "projects.actionFailed": "失败：{error}",
+  "config.group.projects": "项目",
+  "config.group.projectsDesc": "进行中项目的活跃窗口：到期自动休眠",
+  "config.projectsTtl": "项目活跃天数",
+  "config.projectsTtlHint": "默认 14；到期自动休眠，范围 1–60 天",
+  "config.projectsTtlInvalid": "项目活跃天数需为 1–60 的整数，已拦截本次保存"
 }

@@ -344,6 +344,27 @@ const LOCALE_NS = "heartbeat";
 				"panel.tab.profile": "画像",
 				"panel.tab.weekly": "周报",
 				"panel.tab.config": "设置",
+				// ── 进行中项目（批次5 s3）：画像页项目视图 + 设置页 TTL ──
+				"section.projects": "进行中项目",
+				"projects.counts": "活跃 {active} ／ 休眠 {dormant} ／ 已结案 {closed}",
+				"projects.unsupported": "当前版本不支持进行中项目视图",
+				"projects.retry": "重试",
+				"projects.showClosed": "显示已结案",
+				"projects.hideClosed": "隐藏已结案",
+				"projects.emptyRows": "暂无进行中项目",
+				"projects.status.active": "活跃",
+				"projects.status.dormant": "休眠",
+				"projects.status.closed": "已结案",
+				"projects.until": "到期：{date}",
+				"projects.close": "结案",
+				"projects.closeConfirm": "确认结案：{topic}",
+				"projects.wake": "唤醒",
+				"projects.actionFailed": "失败：{error}",
+				"config.group.projects": "项目",
+				"config.group.projectsDesc": "进行中项目的活跃窗口：到期自动休眠",
+				"config.projectsTtl": "项目活跃天数",
+				"config.projectsTtlHint": "默认 14；到期自动休眠，范围 1–60 天",
+				"config.projectsTtlInvalid": "项目活跃天数需为 1–60 的整数，已拦截本次保存",
 			},
 			en: {
 				"common.loading": "Loading…",
@@ -585,6 +606,27 @@ const LOCALE_NS = "heartbeat";
 				"panel.tab.profile": "Profile",
 				"panel.tab.weekly": "Weekly",
 				"panel.tab.config": "Settings",
+				// ── Ongoing projects (batch5 s3): profile view + settings TTL ──
+				"section.projects": "Ongoing projects",
+				"projects.counts": "Active {active} / Dormant {dormant} / Closed {closed}",
+				"projects.unsupported": "This DSH version does not support the ongoing-projects view",
+				"projects.retry": "Retry",
+				"projects.showClosed": "Show closed",
+				"projects.hideClosed": "Hide closed",
+				"projects.emptyRows": "No ongoing projects",
+				"projects.status.active": "Active",
+				"projects.status.dormant": "Dormant",
+				"projects.status.closed": "Closed",
+				"projects.until": "Until {date}",
+				"projects.close": "Close",
+				"projects.closeConfirm": "Confirm close: {topic}",
+				"projects.wake": "Wake",
+				"projects.actionFailed": "Failed: {error}",
+				"config.group.projects": "Projects",
+				"config.group.projectsDesc": "Active window of ongoing projects: auto-dormant when due",
+				"config.projectsTtl": "Project active days",
+				"config.projectsTtlHint": "Default 14; auto-dormant when due, 1-60 days",
+				"config.projectsTtlInvalid": "Project active days must be an integer within 1-60; save blocked",
 			},
 		};
 		const fill = (text, params) => String(text).replace(/\{(\w+)\}/g, (match, key) => (params && key in params ? String(params[key]) : match));
@@ -1239,6 +1281,155 @@ const LOCALE_NS = "heartbeat";
 				);
 			}
 
+
+			// ── 进行中项目（批次5 s3）：projects.list / close / wake ─────────
+			// 旧宿主没有这三个端点：projects.list 首拉失败 → 整块降级为「当前
+			// 版本不支持」一行（附错误详情与重试按钮），不抛未捕获异常；行字段
+			// 逐个防御，缺什么显示「—」。不做轮询：挂载 / 开关切换 / 操作成功 /
+			// 手动重试时才拉。RPC 形状以宿主实现为准：
+			// value = { projects: rows, total, counts:{active,dormant,closed} }。
+			function ProjectsBlock() {
+				const [rows, setRows] = React.useState(null);        // null = 尚未成功拉到
+				const [counts, setCounts] = React.useState(null);
+				const [loadErr, setLoadErr] = React.useState(null);  // 首拉失败 → 不支持档
+				const [listErr, setListErr] = React.useState("");    // 已加载后的重拉失败 → 错误行 + 重试
+				const [includeClosed, setIncludeClosed] = React.useState(false);
+				const [confirmId, setConfirmId] = React.useState(null);
+				const [actionErr, setActionErr] = React.useState({}); // { [id]: message }
+				// 迟到响应守卫：开关/操作连发时，旧请求的结果不许覆盖新请求的。
+				const seqRef = React.useRef(0);
+				const load = React.useCallback((inc) => {
+					const seq = ++seqRef.current;
+					return rpc("projects.list", { limit: 20, includeClosed: inc === true }).then(
+						(v) => {
+							if (seq !== seqRef.current) return v;
+							const list = v && Array.isArray(v.projects) ? v.projects : [];
+							setRows(list);
+							setCounts(v && v.counts && typeof v.counts === "object" ? v.counts : null);
+							setLoadErr(null);
+							setListErr("");
+							return v;
+						},
+					);
+				}, []);
+				React.useEffect(() => {
+					let alive = true;
+					load(false).catch((e) => { if (alive) setLoadErr(String(e).slice(0, 120)); });
+					return () => { alive = false; };
+				}, [load]);
+				const retryFirst = () => {
+					setRows(null); setLoadErr(null); setListErr("");
+					load(false).catch((e) => setLoadErr(String(e).slice(0, 120)));
+				};
+				const retryList = () => {
+					setListErr("");
+					load(includeClosed).catch((e) => setListErr(String(e).slice(0, 120)));
+				};
+				const toggleClosed = () => {
+					const next = !includeClosed;
+					setIncludeClosed(next);
+					setListErr("");
+					load(next).catch((e) => setListErr(String(e).slice(0, 120)));
+				};
+				const act = (endpoint, id) => {
+					if (!id) return;
+					setActionErr((m) => ({ ...m, [id]: "" }));
+					rpc(endpoint, { id }).then(
+						() => { load(includeClosed).catch((e) => setListErr(String(e).slice(0, 120))); },
+						(e) => setActionErr((m) => ({ ...m, [id]: String(e).slice(0, 80) })),
+					);
+				};
+				const onCloseClick = (row) => {
+					const id = row && row.id != null && String(row.id) !== "" ? String(row.id) : "";
+					if (!id) return;
+					// 二次确认：第一次点只进确认态（按钮变红、文案带 topic），不发
+					// projects.close；再点一次才真发。
+					if (confirmId === id) {
+						setConfirmId(null);
+						act("projects.close", id);
+						return;
+					}
+					setConfirmId(id);
+				};
+				const onWakeClick = (row) => {
+					const id = row && row.id != null && String(row.id) !== "" ? String(row.id) : "";
+					act("projects.wake", id);
+				};
+				const fmtUntil = (v) => {
+					const s = v == null ? "" : String(v);
+					return /^\d{4}-\d{2}-\d{2}/.test(s) ? L("projects.until", { date: s.slice(0, 10) }) : "—";
+				};
+				const badgeFor = (status) => {
+					// closed 红：现有徽标类只有绿/蓝/琥珀/灰，沿用 hb-badge 体系 + 内联红，
+					// 不新发明 CSS 变量、不新增类名。
+					if (status === "active") return React.createElement("span", { className: "hb-badge hb-badgeOk" }, t("projects.status.active"));
+					if (status === "dormant") return React.createElement("span", { className: "hb-badge hb-badgeOff" }, t("projects.status.dormant"));
+					if (status === "closed") return React.createElement("span", { className: "hb-badge", style: { background: "rgba(229,72,77,.16)", color: "#e5484d" } }, t("projects.status.closed"));
+					return React.createElement("span", null, "—");
+				};
+				const rowView = (row, idx) => {
+					const r = row && typeof row === "object" ? row : {};
+					const id = r.id != null && String(r.id) !== "" ? String(r.id) : "";
+					const topic = r.topic != null && String(r.topic) !== "" ? String(r.topic) : "—";
+					const sub = r.subTopic != null && String(r.subTopic) !== "" ? String(r.subTopic) : "—";
+					const content = r.content != null && String(r.content) !== "" ? String(r.content) : "—";
+					const status = r.status != null && String(r.status) !== "" ? String(r.status) : "";
+					const canClose = status === "active" || status === "dormant";
+					const errText = id && actionErr[id] ? actionErr[id] : "";
+					return React.createElement("div", { key: id || "row-" + idx, style: entryBox },
+						React.createElement("div", { style: entryHead },
+							topic + "/" + sub,
+							" ",
+							badgeFor(status),
+							" ",
+							fmtUntil(r.activeUntil)),
+						React.createElement("div", { style: entryBody }, content),
+						canClose || status === "closed" ? React.createElement("div", { style: rowStyle },
+							canClose ? React.createElement("button", {
+								style: confirmId === id ? { ...buttonStyle, background: "#e5484d" } : buttonGhost,
+								onClick: () => onCloseClick(r),
+							}, confirmId === id ? L("projects.closeConfirm", { topic }) : t("projects.close")) : null,
+							status === "closed" ? React.createElement("button", {
+								style: buttonGhost,
+								onClick: () => onWakeClick(r),
+							}, t("projects.wake")) : null,
+						) : null,
+						errText ? React.createElement("div", { style: { ...hintStyle, color: "#e5484d" } }, L("projects.actionFailed", { error: errText })) : null,
+					);
+				};
+				const countsText = counts
+					? L("projects.counts", {
+						active: counts.active == null ? "—" : String(counts.active),
+						dormant: counts.dormant == null ? "—" : String(counts.dormant),
+						closed: counts.closed == null ? "—" : String(counts.closed),
+					})
+					: "—";
+				const head = React.createElement("div", { style: blockHead }, t("section.projects"));
+				if (rows === null && !loadErr) {
+					return React.createElement("div", null, head, React.createElement("div", { style: hintStyle }, t("common.loading")));
+				}
+				if (rows === null) {
+					// 旧宿主 / 首拉失败：整块降级为「不支持」一行，附错误详情与重试。
+					return React.createElement("div", null,
+						head,
+						React.createElement("div", { style: { ...hintStyle, fontWeight: 600 } }, t("projects.unsupported")),
+						React.createElement("div", { style: { ...hintStyle, color: "#e5484d" } }, L("common.loadFailed", { error: loadErr })),
+						React.createElement("div", { style: rowStyle },
+							React.createElement("button", { style: buttonGhost, onClick: retryFirst }, t("projects.retry"))),
+					);
+				}
+				return React.createElement("div", null,
+					head,
+					React.createElement("div", { style: hintStyle }, countsText),
+					React.createElement("div", { style: rowStyle },
+						React.createElement("button", { style: includeClosed ? buttonStyle : buttonGhost, onClick: toggleClosed }, includeClosed ? t("projects.hideClosed") : t("projects.showClosed")),
+						rows.length === 0 ? React.createElement("span", { style: hintStyle }, t("projects.emptyRows")) : null),
+					listErr ? React.createElement("div", { style: rowStyle },
+						React.createElement("span", { style: { ...hintStyle, color: "#e5484d" } }, L("common.loadFailed", { error: listErr })),
+						React.createElement("button", { style: buttonGhost, onClick: retryList }, t("projects.retry"))) : null,
+					rows.length === 0 ? null : React.createElement("div", { style: scrollBox }, rows.map(rowView)),
+				);
+			}
 			// ── 配置 + 账本 ───────────────────────────────────────────────
 			// 节律配置走 RPC + 宿主侧 data/settings/ui.json（v1.7.0）：
 			// 三代宿主（0.1.1 scope / 0.1.5 installSection / 0.1.7 profile
@@ -1277,6 +1468,12 @@ const LOCALE_NS = "heartbeat";
 				// 静默收尾（2.3.0 实验性）：默认关。
 				const concludeSilent = !!value && value.concludeSilentTurn === true;
 				const psyEnabled = !!value && value.psyEnabled === true;
+					// 项目活跃 TTL（批次5 s3）：新宿主 uiGet 带 projectsTtlDays（1–60）。
+					// 旧宿主没有该键：known=false → 展示默认 14，但保存时不带该键
+					// （老 config.set 的键白名单拒收未知键，整单保存会跟着失败）。
+					const ttlRaw = value ? Number(value.projectsTtlDays) : NaN;
+					const ttlKnown = Number.isFinite(ttlRaw);
+					const projectsTtl = ttlKnown ? ttlRaw : 14;
 				// 静默时段（v2.2）：policy 用户层字段（gate.quietHours），保存后下一跳生效。
 				const quietStart = value && typeof value.quietStart === "string" ? value.quietStart : "01:30";
 				const quietEnd = value && typeof value.quietEnd === "string" ? value.quietEnd : "06:30";
@@ -1291,10 +1488,11 @@ const LOCALE_NS = "heartbeat";
 				const [draftPsy, setDraftPsy] = React.useState(psyEnabled);
 				const [draftQuietStart, setDraftQuietStart] = React.useState(quietStart);
 				const [draftQuietEnd, setDraftQuietEnd] = React.useState(quietEnd);
+					const [draftProjectsTtl, setDraftProjectsTtl] = React.useState(projectsTtl);
 				const [status, setStatus] = React.useState("");
 				// 保存失败单独一行红字：不再只靠按钮旁的 status 一行灰字（issue #7）。
 				const [saveErr, setSaveErr] = React.useState("");
-				React.useEffect(() => { setDraftInterval(interval); setDraftCap(cap); setDraftTimeInject(timeInject); setDraftStatusbar(statusbar); setDraftIdle(idleMode); setDraftTokenSaver(tokenSaver); setDraftVisionEngine(visionEngine); setDraftConcludeSilent(concludeSilent); setDraftPsy(psyEnabled); setDraftQuietStart(quietStart); setDraftQuietEnd(quietEnd); }, [interval, cap, timeInject, statusbar, idleMode, tokenSaver, visionEngine, concludeSilent, psyEnabled, quietStart, quietEnd]);
+				React.useEffect(() => { setDraftInterval(interval); setDraftCap(cap); setDraftTimeInject(timeInject); setDraftStatusbar(statusbar); setDraftIdle(idleMode); setDraftTokenSaver(tokenSaver); setDraftVisionEngine(visionEngine); setDraftConcludeSilent(concludeSilent); setDraftPsy(psyEnabled); setDraftQuietStart(quietStart); setDraftQuietEnd(quietEnd); setDraftProjectsTtl(projectsTtl); }, [interval, cap, timeInject, statusbar, idleMode, tokenSaver, visionEngine, concludeSilent, psyEnabled, quietStart, quietEnd, projectsTtl]);
 				// v2.1.0 面板改造：分组小节文案走 DICT 的 config.group.*。
 				// 「多久生效」依据 src/rpc.ts 的 config.set 实现判定：
 				//   intervalMin → applyHeartbeatInterval 立即重排定时器（保存后立刻生效）；
@@ -1345,7 +1543,9 @@ const LOCALE_NS = "heartbeat";
 						const di = Math.max(1, Math.min(1440, Math.floor(Number(draftInterval) || 0)));
 						const dc = Math.max(1, Math.min(50, Math.floor(Number(draftCap) || 0)));
 						const dt = Math.max(0, Math.min(1440, Math.floor(Number(draftTimeInject) || 0)));
-						const v = await rpc("config.set", {
+						// 项目活跃 TTL（批次5 s3）：前端先拦——非整数/越界不发 config.set；
+						// 旧宿主（config.get 无 projectsTtlDays 键）不带该键，见上方 ttlKnown 注释。
+						let payload = {
 							intervalMin: di,
 							maxDailySend: dc,
 							timeInjectMin: dt,
@@ -1357,7 +1557,17 @@ const LOCALE_NS = "heartbeat";
 							psyEnabled: !!draftPsy,
 							quietStart: draftQuietStart,
 							quietEnd: draftQuietEnd,
-						});
+						};
+						if (ttlKnown) {
+							const dttl = Number(draftProjectsTtl);
+							if (!Number.isInteger(dttl) || dttl < 1 || dttl > 60) {
+								setStatus("");
+								setSaveErr(L("config.projectsTtlInvalid"));
+								return;
+							}
+							payload.projectsTtlDays = dttl;
+						}
+						const v = await rpc("config.set", payload);
 						setValue(v);
 						setStatus(t("config.saved"));
 						// 成功必须清掉上一次的失败红字，否则红绿并存。
@@ -1429,6 +1639,11 @@ const LOCALE_NS = "heartbeat";
 							"–",
 							React.createElement("input", { style: inputStyle, type: "time", disabled: readonly, value: inputValue(draftQuietEnd), onChange: (e) => setDraftQuietEnd(e.target.value) })),
 						t("config.quietHoursHint"), EFFECT_NEXT),
+					// ── 项目（批次5 s3）：projectsTtlDays，1–60，默认 14 ──
+					groupTitle(t("config.group.projects"), t("config.group.projectsDesc")),
+					paramRow(t("config.projectsTtl"),
+						React.createElement("input", { style: inputStyle, type: "number", min: 1, max: 60, disabled: readonly, placeholder: inputPlaceholder, value: inputValue(draftProjectsTtl), onChange: (e) => setDraftProjectsTtl(e.target.value), "data-role": "projectsTtl" }),
+						t("config.projectsTtlHint"), EFFECT_NEXT),
 					paramRow(t("config.statusbar"), toggleBtn(draftStatusbar, setDraftStatusbar), t("config.statusbarHint"), EFFECT_NEXT),
 					// ── 视觉（v2.2.1-native.1）：每跳截屏识别走哪个引擎 ──
 					groupTitle(t("config.group.vision"), t("config.group.visionDesc")),
@@ -1683,7 +1898,7 @@ const LOCALE_NS = "heartbeat";
 							React.createElement(SeedsSection, null),
 						)) : null,
 						tab === "interests" ? card(t("panel.tab.interests"), React.createElement(InterestsSection, null)) : null,
-						tab === "profile" ? card(t("panel.tab.profile"), React.createElement(ProfileSection, null)) : null,
+					tab === "profile" ? card(t("panel.tab.profile"), React.createElement("div", null, React.createElement(ProfileSection, null), React.createElement(ProjectsBlock, null))) : null,
 						tab === "weekly" ? card(t("panel.tab.weekly"), React.createElement(WeeklySection, null)) : null,
 						tab === "config" ? React.createElement(
 							"div",
