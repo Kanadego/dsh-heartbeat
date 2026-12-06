@@ -26,6 +26,7 @@ import {
 } from './types.js';
 import { checkAddAgainstSchema, type ProfileSchema } from './schema.js';
 import { tryParseJournalRecord } from './shapes.js';
+import { applyProjectEvents, emptyProjectsState, loadProjectsState, saveProjectsState } from './projects.js';
 import { matchFilesRecursive } from '../core/fs-walk.js';
 import { appendAuditLine } from '../core/audit-log.js';
 
@@ -488,6 +489,10 @@ export interface PersistWithJournalResult {
   journalAppended: boolean;
   /** The materialized view was rewritten after the journal append. */
   projectionWritten: boolean;
+  /** v2.5: projects-state.json was rewritten after the journal append.
+   *  Absent/false also covers "this record carried no project events" — in that
+   *  case the file is not touched at all (not even its seq). */
+  projectsProjectionWritten: boolean;
 }
 
 export interface PersistWithJournalOpts {
@@ -540,9 +545,72 @@ export function persistWithJournal(
     } else {
       appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), entry);
     }
-    return { journalAppended: true, projectionWritten: false };
+    return { journalAppended: true, projectionWritten: false, projectsProjectionWritten: false };
   }
-  return { journalAppended: true, projectionWritten: true };
+  return {
+    journalAppended: true,
+    projectionWritten: true,
+    projectsProjectionWritten: writeProjectsProjection(guard, dataDir, record, opts?.onProjectionError),
+  };
+}
+
+/**
+ * Feed this record's project events into the derived projects-state view.
+ *
+ * Contract (DESIGN-NEXT §9-F20, w2 replay must implement the same rule):
+ *  - NOTHING is touched when the record carries no project events. A plain
+ *    profile write must not move seq — the replay watermark compares it.
+ *  - On success seq goes up by exactly 1 (one journal record, one step).
+ *  - ANY failure is swallowed and audited; a beat must never be blocked by a
+ *    derived view. A corrupt/unreadable state file restarts from the empty
+ *    state (audited as projects_state_rebuild_pending) before the events land.
+ */
+function writeProjectsProjection(
+  guard: PathGuard,
+  dataDir: string,
+  record: Omit<JournalRecord, 'ts'>,
+  onProjectionError?: (e: unknown) => void,
+): boolean {
+  const events = record.projects;
+  if (!Array.isArray(events) || events.length === 0) return false;
+
+  const audit = (entry: Record<string, unknown>): void => {
+    if (onProjectionError) {
+      try {
+        onProjectionError(entry);
+        return;
+      } catch { /* an audit sink must never break a beat */ }
+      return;
+    }
+    appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), entry);
+  };
+
+  try {
+    const loaded = loadProjectsState(guard, dataDir);
+    let base = loaded.state;
+    if (!loaded.ok) {
+      // Unreadable state: the journal is the authority, so an empty base is
+      // safe — but say so, because the projection is now behind on history.
+      appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), {
+        event: 'projects_state_rebuild_pending',
+        runId: record.runId,
+        reason: String(loaded.reason ?? (loaded.exists ? 'unreadable' : 'missing')).slice(0, 160),
+      });
+      base = emptyProjectsState();
+    }
+    const reduced = applyProjectEvents(base, events);
+    saveProjectsState(guard, dataDir, { ...reduced, seq: reduced.seq + 1 });
+    return true;
+  } catch (e) {
+    // Stable metadata only — never entry content, never chat text.
+    audit({
+      event: 'projects_projection_write_failed',
+      runId: record.runId,
+      error: String(e).slice(0, 160),
+      journalAppended: true,
+    });
+    return false;
+  }
 }
 
 // ── journal replay (verify / rebuild, r2 §14) ───────────────────────────

@@ -22,7 +22,7 @@ import {
   runDeterministicAging,
 } from './store.js';
 import type { ProfileSchema } from './schema.js';
-import type { ProfileDoc, ProfileOp } from './types.js';
+import type { ProfileDoc, ProfileOp, ProjectEvent } from './types.js';
 
 export interface CommitOptions {
   runId: string;
@@ -36,6 +36,10 @@ export interface CommitOptions {
    *  temporal whitelist would silently vanish, because commitOps cannot reach
    *  loadProfileSchema on its own (configDir is package-root, not dataDir). */
   schema?: ProfileSchema;
+  /** v2.5 project lifecycle events (TOUCH today; CLOSE/WAKE in批次5). They ride
+   *  the SAME journal record as the profile ops — one commit, one line — and are
+   *  also fed to the projects-state projection by persistWithJournal. */
+  projectEvents?: ProjectEvent[];
 }
 
 export interface CommitOutcome {
@@ -86,7 +90,10 @@ export function commitOps(
   flags?: { age?: boolean },
 ): CommitOutcome {
   const doc = loadProfile(guard, profileFilePath(dataDir));
-  if (ops.length === 0 && !flags?.age) {
+  // Project events alone are a legitimate write (a TOUCH carries no profile op):
+  // nothing may early-return while either queue has work.
+  const projectEvents = opts.projectEvents ?? [];
+  if (ops.length === 0 && !flags?.age && projectEvents.length === 0) {
     return { doc, applied: [], rejected: [], entries: [] };
   }
   // Four-layer store guards unchanged (whitelist, evidence gate, confidence
@@ -100,6 +107,9 @@ export function commitOps(
     applied: report.applied,
     rejected: report.rejected,
     entries,
+    // Omit the key entirely when empty: a plain profile write must not put a
+    // stray `projects: []` on the journal line (w2 counts records CARRYING events).
+    ...(projectEvents.length > 0 ? { projects: projectEvents } : {}),
   });
   const auditFile = path.join(dataDir, 'logs', 'heartbeat.jsonl');
   for (const op of report.applied) {

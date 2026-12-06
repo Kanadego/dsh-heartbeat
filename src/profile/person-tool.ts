@@ -26,7 +26,16 @@ import { loadProfile, profileFilePath } from './store.js';
 import { materializeEvidence } from './shapes.js';
 import { MAX_CHAT_SEEDS_PER_RUN } from './consolidate.js';
 import { addSeed, seedsFilePath } from '../seeds/pool.js';
-import { PARTITIONS, type Evidence, type InboxItem, type Partition, type ProfileOp, type Temporal } from './types.js';
+import { PARTITIONS, type Evidence, type InboxItem, type Partition, type ProfileOp, type ProjectEvent, type Temporal } from './types.js';
+import {
+  activeUntilOf,
+  applyTouch,
+  findProject,
+  loadProjectsState,
+  MAX_TOUCHES_PER_RUN,
+  PROJECT_SOURCES,
+  type ProjectSource,
+} from './projects.js';
 
 /** Minimal structural typing of the host shape — deliberately no dsh-tools
  *  import (same stance as ledger/tool.ts:37-39). */
@@ -74,7 +83,10 @@ interface ExecContext {
   agent?: { session?: { id?: string } };
 }
 
-const PERSON_OPS = ['ADD', 'UPDATE', 'INVALIDATE', 'NOOP', 'CHAT_SEED'] as const;
+const PERSON_OPS = ['ADD', 'UPDATE', 'INVALIDATE', 'NOOP', 'CHAT_SEED', 'TOUCH'] as const;
+
+/** Clock-skew tolerance for the TOUCH time gate (DESIGN-NEXT §3.2 ④). */
+const TOUCH_FUTURE_GRACE_MS = 60_000;
 
 function fail(reason: string, hint?: string): { ok: false; reason: string; hint?: string; message: string } {
   return { ok: false, reason, ...(hint ? { hint } : {}), message: hint ? `${reason}。${hint}` : reason };
@@ -94,19 +106,20 @@ function buildPersonWriteTool(deps: ProfileToolDeps): unknown {
       '（partition 只能是 interest/projects/comm/psy 四者之一，topic/subTopic 必须逐字来自白名单，' +
       'evidenceRefs 填本轮观察编号如 o1）；op=UPDATE 修一条（id + changes）；' +
       'op=INVALIDATE 作废一条（id + evidenceRefs，stable 条目必须有更新观察）；' +
-      'op=NOOP 表示本轮无画像变化；op=CHAT_SEED 提交一条值得主动聊的话题素材。' +
+      'op=NOOP 表示本轮无画像变化；op=TOUCH 给一个已有的 projects 项目条目续期（id + evidenceRefs）；' +
+      '不新建条目，不结案；op=CHAT_SEED 提交一条值得主动聊的话题素材。' +
       '填错字段会被当场退回并给出改法，按 hint 修改后重新调用即可。',
     parameters: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: [...PERSON_OPS], description: '裁决类型：ADD/UPDATE/INVALIDATE/NOOP/CHAT_SEED' },
+        op: { type: 'string', enum: [...PERSON_OPS], description: '裁决类型：ADD/UPDATE/INVALIDATE/NOOP/CHAT_SEED/TOUCH' },
         partition: { type: 'string', description: 'op=ADD 时必填：interest / projects / comm / psy 四选一' },
         topic: { type: 'string', description: 'op=ADD 时必填：该分区下的合法 topic（逐字）' },
         subTopic: { type: 'string', description: 'op=ADD 时必填：该 topic 下的合法 subTopic（逐字）' },
         content: { type: 'string', description: 'op=ADD 时必填：一句话画像内容' },
         temporal: { type: 'string', enum: ['stable', 'volatile'], description: 'op=ADD 可选：stable=长期，volatile=短期' },
         confidence: { type: 'number', description: 'op=ADD/UPDATE 可选：0..1 置信度' },
-        id: { type: 'string', description: 'op=UPDATE/INVALIDATE 时必填：条目 id（person_read 可查）' },
+        id: { type: 'string', description: 'op=UPDATE/INVALIDATE/TOUCH 时必填：条目 id（person_read 可查）' },
         changes: {
           type: 'object',
           properties: {
@@ -116,7 +129,7 @@ function buildPersonWriteTool(deps: ProfileToolDeps): unknown {
           description: 'op=UPDATE 时必填：要改的字段（至少一个）',
         },
         why: { type: 'string', description: '一句话依据（UPDATE 引用观察来处）' },
-        evidenceRefs: { type: 'array', items: { type: 'string' }, description: 'op=ADD/INVALIDATE 时必填：本轮观察编号，如 ["o1"]' },
+        evidenceRefs: { type: 'array', items: { type: 'string' }, description: 'op=ADD/INVALIDATE/TOUCH 时必填：本轮观察编号，如 ["o1"]' },
         text: { type: 'string', description: 'op=CHAT_SEED 时必填：一句话话题素材（<=60字）' },
         topicHint: { type: 'string', description: 'op=CHAT_SEED 可选：话题名' },
       },
@@ -209,6 +222,116 @@ function buildPersonWriteTool(deps: ProfileToolDeps): unknown {
         } catch (e) {
           return fail(`聊天种子写入失败：${String(e).slice(0, 120)}`);
         }
+      }
+
+      if (op === 'TOUCH') {
+        // 续期一个已有的 projects 条目（DESIGN-NEXT §3.2 五条校验，顺序固定）。
+        // 不吃画像写入配额（ctx.wrote 不动），只吃本轮 3 条上限（ctx.touches）。
+        const id = clean(a.id);
+        if (!id) return fail('TOUCH 需要 id（用 person_read 查 projects 分区的条目）');
+
+        // ① 目标存在、在 projects 分区、仍有效、未结案 —— 一律从磁盘现读，不许缓存 doc。
+        const doc = loadProfile(ctx.guard, profileFilePath(ctx.dataDir));
+        const entry = doc.partitions.projects?.entries.find((e) => e.id === id);
+        if (!entry) {
+          return fail(`TOUCH 目标不存在：${id}（用 person_read 查）`);
+        }
+        if (entry.partition !== 'projects') {
+          return fail(`TOUCH 只给 projects 分区的条目续期：${id} 在 ${entry.partition} 分区`);
+        }
+        if (entry.validTo !== null) {
+          return fail(`TOUCH 目标已作废：${id}（validTo=${entry.validTo}）`, '作废条目不再续期，需要的话另起一条 ADD');
+        }
+        const projectsState = loadProjectsState(ctx.guard, ctx.dataDir);
+        const project = projectsState.ok ? findProject(projectsState.state, id) : undefined;
+        if (project && project.closedAt !== null) {
+          return fail(`TOUCH 目标已结案：${id}（closedAt=${project.closedAt}）`, '已结案的项目要先唤醒才能续期');
+        }
+
+        // ② evidenceRefs 必须是本轮授权批次里的观察编号
+        const refs = evidenceRefsOf(a.evidenceRefs);
+        if (refs.length === 0) {
+          return fail('TOUCH 需要至少一个观察编号（evidenceRefs）', availableRefsHint(ctx.observations));
+        }
+        const evidence = materializeEvidence(refs, ctx.observations, 'person_touch');
+        if (evidence.reason) {
+          return fail(evidence.reason.replace(/^person_touch: /, ''), availableRefsHint(ctx.observations));
+        }
+        if (evidence.evidence.length === 0) {
+          return fail('TOUCH 没有可用证据', availableRefsHint(ctx.observations));
+        }
+
+        // ③ 来源必须在允许名单（助手/模型自产内容不续期：只认 inbox 观察）
+        const allowed = PROJECT_SOURCES as readonly string[];
+        const badKind = evidence.evidence.find((e) => !allowed.includes(e.kind));
+        if (badKind) {
+          return fail(`TOUCH 不接受这种来源：${String(badKind.kind)}`, `可续期的来源只有：${PROJECT_SOURCES.join(' / ')}`);
+        }
+
+        // ④ 时间取证据时间（不是模型给的），并挡未来时间
+        const touches: { source: ProjectSource; at: string; ref: string }[] = [];
+        for (const e of evidence.evidence) {
+          const atMs = Date.parse(e.at);
+          if (!Number.isFinite(atMs)) {
+            return fail(`TOUCH 证据时间不可解析：${String(e.at)}（观察 ${e.ref}）`);
+          }
+          if (atMs > ctx.now + TOUCH_FUTURE_GRACE_MS) {
+            return fail(`TOUCH 证据时间在未来：${e.at}（观察 ${e.ref}）`, '模型正文里的日期不作时间依据，只认观察自带的时间戳');
+          }
+          touches.push({ source: e.kind as ProjectSource, at: e.at, ref: e.ref });
+        }
+
+        // ⑤ 单轮上限（成功落盘后才计数）
+        const used = ctx.touches ?? 0;
+        if (used >= MAX_TOUCHES_PER_RUN) {
+          return fail(`本轮 TOUCH 已达上限（${MAX_TOUCHES_PER_RUN} 条），多余的不再收`, '剩余的留到下一轮');
+        }
+
+        // 同笔提交：TOUCH 没有画像 op，项目事件单独走一次 commitOps（journal 一行）。
+        const event: ProjectEvent = { type: 'touch', id, touches };
+        const outcome = commitOps(ctx.guard, ctx.dataDir, [], {
+          runId: ctx.runId,
+          policy: ctx.policy,
+          now: ctx.now,
+          ...(ctx.schema ? { schema: ctx.schema } : {}),
+          projectEvents: [event],
+        });
+        if (outcome.applied.length !== 0 || outcome.rejected.length !== 0) {
+          const reason = outcome.rejected[0]?.reason ?? 'store 拒绝了这条操作';
+          return fail(reason);
+        }
+        ctx.touches = used + 1;
+        // 审计只写 ID / 来源 / evidence ref —— 绝不写画像正文或聊天正文。
+        try {
+          appendAuditLine(deps.dataDir + '/logs/heartbeat.jsonl', {
+            event: 'project_touch',
+            runId: ctx.runId,
+            id,
+            sources: touches.map((t) => t.source),
+            refs: touches.map((t) => t.ref),
+          });
+        } catch { /* audit must never break the tool */ }
+        // 活跃至现算，方便模型自检。
+        const summed = applyTouch(
+          project ?? {
+            id,
+            lastBySource: {},
+            lastWanderedAt: null,
+            closedAt: null,
+            closedBy: null,
+            searches: [],
+          },
+          touches,
+        );
+        const untilIso = new Date(activeUntilOf(summed)).toISOString();
+        const sourceText = [...new Set(touches.map((t) => t.source))].join('、');
+        return {
+          ok: true,
+          op: 'TOUCH',
+          id,
+          changed: true,
+          message: `已续期：${id}（来源 ${sourceText}，活跃至 ${untilIso}）`,
+        };
       }
 
       // ── ADD / UPDATE / INVALIDATE：写画像的三个型 ─────────────────────

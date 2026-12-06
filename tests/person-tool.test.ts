@@ -184,6 +184,52 @@ test('requirement 7: evidenceRefs pointing at a nonexistent id → refused, hint
   }
 });
 
+// ── 批次4 · w1：TOUCH 的入口口径（完整端到端在 profile-projects-touch.test.ts）──
+//
+// 这里只钉死与 person_write 工具面有关的三件事：枚举里真的多了 TOUCH、
+// NOOP/CHAT_SEED 的既有语义没被它挤掉、以及「没有活动轮次」这条最外层闸门
+// 对 TOUCH 同样生效。
+
+test('batch4-w1: TOUCH is in the op enum and a missing id gets a person_read hint', async () => {
+  const ctx = startTurn();
+  try {
+    const before = snapshot();
+    const r = result(await write.execute({ op: 'TOUCH' }));
+    assert.equal(r.ok, false);
+    assert.match(r.reason ?? '', /TOUCH 需要 id/);
+    assert.match(r.reason ?? '', /person_read/);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(ctx.touches ?? 0, 0);
+    assert.equal(ctx.wrote, 0, 'TOUCH 失败不烧画像配额');
+  } finally {
+    endTurn(ctx);
+  }
+});
+
+test('batch4-w1: TOUCH without an active turn is refused before anything else', async () => {
+  endTurnContext('never-matched');
+  const before = snapshot();
+  const r = result(await write.execute({ op: 'TOUCH', id: 'pwhatever', evidenceRefs: ['o1'] }));
+  assert.equal(r.ok, false);
+  assert.match(r.reason ?? '', /没有进行中的裁决轮次/);
+  assert.deepEqual(snapshot(), before);
+});
+
+test('batch4-w1: NOOP and CHAT_SEED keep their counters after TOUCH joined the enum', async () => {
+  const ctx = startTurn();
+  try {
+    const noop = result(await write.execute({ op: 'NOOP' }));
+    assert.equal(noop.ok, true);
+    assert.equal(ctx.noop, 1);
+    const seed = result(await write.execute({ op: 'CHAT_SEED', text: '他最近在折腾启示录海报' }));
+    assert.equal(seed.ok, true);
+    assert.equal(ctx.seeds, 1);
+    assert.equal(ctx.touches ?? 0, 0, 'TOUCH 计数器不被其它 op 影响');
+  } finally {
+    endTurn(ctx);
+  }
+});
+
 test('requirement 5: a successful write lands (journal + profile_op audit + readback)', async () => {
   const ctx = startTurn();
   try {

@@ -2,6 +2,8 @@
 // slow-evolving model of the user. Not the material pool (hot cache), not
 // DSH long-term memory (conversation-validated layer).
 
+import type { ProjectClosedBy, ProjectSource } from './projects.js';
+
 export type Partition = 'interest' | 'projects' | 'comm' | 'psy';
 export type Temporal = 'volatile' | 'stable';
 export type EvidenceKind = 'chat' | 'screen' | 'browse' | 'hand' | 'ledger';
@@ -75,6 +77,15 @@ export type ProfileOp =
  */
 export const JOURNAL_VERSION = 2;
 
+/**
+ * 一条项目生命周期事件。与画像 op 同笔 journal 记录，是 CLOSE/WAKE 的唯一权威来源。
+ * 事件里的 `at` 一律由代码从已验证的证据取好再写进来——模型永远碰不到时间字段。
+ */
+export type ProjectEvent =
+  | { type: 'touch'; id: string; touches: { source: ProjectSource; at: string; ref: string }[] }
+  | { type: 'close'; id: string; at: string; by: ProjectClosedBy }
+  | { type: 'wake'; id: string; at: string };
+
 export interface JournalRecord {
   v?: number;
   ts: string;
@@ -85,6 +96,10 @@ export interface JournalRecord {
   /** v2 replay path: one full entry snapshot per entry this run touched.
    *  Written by code; the model can never reach this field. */
   entries?: ProfileEntry[];
+  /** v2.5: project lifecycle events carried by THIS record. Absent = none.
+   *  Additive on purpose: a journal line written before v2.5 has no such key
+   *  and must keep parses/replays exactly as it did. */
+  projects?: ProjectEvent[];
 }
 
 export interface ApplyReport {

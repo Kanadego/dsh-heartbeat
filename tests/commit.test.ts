@@ -124,6 +124,53 @@ test('commitOps: two consecutive calls never overwrite each other (fresh-load ru
   assert.deepEqual(contents, ['第一条', '第二条']);
 });
 
+// ── 批次4 · w1：项目生命周期事件与画像 op 同笔 journal ────────────────────
+
+test('commitOps (batch4-w1): projectEvents alone are a write — no early return, journal carries projects', () => {
+  const before = fs.existsSync(profileFile()) ? fs.readFileSync(profileFile(), 'utf8') : '';
+  const beforeJournal = fs.existsSync(journalFile()) ? fs.readFileSync(journalFile(), 'utf8') : '';
+  const outcome = commitOps(guard, paths.dataDir, [], {
+    runId: 'touch-only',
+    policy,
+    now: NOW,
+    schema,
+    projectEvents: [{ type: 'touch', id: 'pGhost', touches: [{ source: 'chat', at: new Date(NOW).toISOString(), ref: 'logs/heartbeat.jsonl#k1' }] }],
+  });
+  assert.equal(outcome.applied.length, 0);
+  assert.equal(outcome.rejected.length, 0);
+  // 没有画像 op 也必须落盘：这是「只有项目事件」不再早退的证明。
+  assert.notEqual(fs.readFileSync(profileFile(), 'utf8'), before, 'settlement/projection 必须被重写');
+  const journal = fs.readFileSync(journalFile(), 'utf8').trim().split('\n');
+  assert.equal(journal.length, beforeJournal.trim().split('\n').filter(Boolean).length + 1);
+  const rec = JSON.parse(journal[journal.length - 1]!) as { projects?: { type: string; id: string }[] };
+  assert.equal(rec.projects?.[0]?.type, 'touch');
+  assert.equal(rec.projects?.[0]?.id, 'pGhost');
+});
+
+test('commitOps (batch4-w1): ops + projectEvents land on ONE journal record (entries and projects together)', () => {
+  const outcome = commitOps(guard, paths.dataDir, [addOp()], {
+    runId: 'both',
+    policy,
+    now: NOW,
+    schema,
+    projectEvents: [{ type: 'touch', id: 'pBoth', touches: [{ source: 'chat', at: new Date(NOW).toISOString(), ref: 'logs/heartbeat.jsonl#k2' }] }],
+  });
+  assert.equal(outcome.applied.length, 1);
+  const journal = fs.readFileSync(journalFile(), 'utf8').trim().split('\n');
+  const rec = JSON.parse(journal[journal.length - 1]!) as { entries?: unknown[]; projects?: unknown[]; v?: number };
+  assert.equal(journal.length, 1, '一次提交只写一行 journal');
+  assert.ok(Array.isArray(rec.entries) && rec.entries.length === 1, 'entries 在同一行');
+  assert.ok(Array.isArray(rec.projects) && rec.projects.length === 1, 'projects 在同一行');
+  assert.equal(rec.v, 2, 'v2 replay 与项目事件共存');
+});
+
+test('commitOps (batch4-w1): a plain profile write never puts a projects key on the journal line', () => {
+  commitOps(guard, paths.dataDir, [addOp()], { runId: 'plain', policy, now: NOW, schema });
+  const journal = fs.readFileSync(journalFile(), 'utf8').trim().split('\n');
+  const rec = JSON.parse(journal[journal.length - 1]!) as Record<string, unknown>;
+  assert.equal('projects' in rec, false, 'w2 靠「有 projects 键」计数，空数组会破坏水位');
+});
+
 test('commitOps: store rejections come back untouched and the journal mirrors the intent', () => {
   const outcome = commitOps(guard, paths.dataDir, [addOp({ topic: 'food', subTopic: 'current' })], { runId: 'c5', policy, now: NOW, schema });
   assert.equal(outcome.applied.length, 0);

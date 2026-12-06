@@ -33,6 +33,10 @@ export interface TurnContext {
   /** Chat seeds accepted this turn (cap MAX_CHAT_SEEDS_PER_RUN, per RUN —
    *  survives the retry round by design). */
   seeds: number;
+  /** TOUCH verdicts accepted this turn (cap = MAX_TOUCHES_PER_RUN, per RUN).
+   *  Optional on purpose: construction sites outside this whitelist (e.g.
+   *  consolidate.ts) must keep compiling untouched; readers use `?? 0`. */
+  touches?: number;
   /** person_write calls rejected this turn (tool-level + apply-level), for the
    *  settlement audit line. */
   rejected: number;
