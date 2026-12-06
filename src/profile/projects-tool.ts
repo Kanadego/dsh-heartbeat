@@ -1,0 +1,278 @@
+// projects list/close/wake as a MODEL TOOL (批次5 s1, DESIGN-NEXT §8 第211行 /
+// §9-B7 第285行): the COMPANION session can see ongoing projects, close one
+// (写 CLOSE) and wake a closed one (写 WAKE). The engine room never sees this
+// tool (its preset allow-list is a whitelist — agent-runtime.ts:152) and never
+// closes anything (DESIGN-NEXT §9-B7: 引擎室不做结案判定).
+//
+// Same plain-object registration shape as the excerpt tool (excerpt/tool.ts):
+// no @deepseek-ai/dsh-tools import. Writes go through commitOps — the single
+// write exit — with EMPTY profile ops and only projectEvents, so CLOSE/WAKE
+// land as journal events (the authority) and the encrypted projects-state.json
+// projection follows via persistWithJournal → writeProjectsProjection
+// (store.ts:650). The model NEVER passes time: at comes from deps.getNow().
+
+import type { PathGuard } from '../core/path-guard.js';
+import type { Policy } from '../config/schema.js';
+import { isSubagentSession } from '../core/session-gate.js';
+import { homeSessionId, type HostSession } from '../core/orchestrator.js';
+import type { WorkspacePaths } from '../core/paths.js';
+import { appendAuditLine } from '../core/audit-log.js';
+import { commitOps } from './commit.js';
+import { loadProfile, profileFilePath } from './store.js';
+import {
+  activeUntilOf,
+  findProject,
+  loadProjectsState,
+  statusOf,
+  type ProjectClosedBy,
+  type ProjectState,
+} from './projects.js';
+import { PARTITIONS } from './types.js';
+
+export interface ProjectsToolDeps {
+  guard: PathGuard;
+  dataDir: string;
+  /** commitOps needs the live policy (same precedent as person-tool
+   *  ProfileToolDeps, src/profile/person-tool.ts:52). */
+  policy: Policy;
+  getNow: () => number;
+  /** 执行期门禁（P0-3 模式，同 person-tool isHomeSession）。The tool serves the
+   *  COMPANION session, so the gate is "home session AND not a subagent" —
+   *  NOT the engine room's verdict. Omitted on hosts that cannot resolve a
+   *  session — then a session-less execute keeps working (tests, direct
+   *  callers). */
+  isHomeSession?(session: { id?: string }): boolean;
+  /** 拒绝时审计（event: 'projects_tool_blocked'）。 */
+  onBlocked?(sessionId: string | null): void;
+}
+
+interface ProjectsToolArgs {
+  action?: unknown;
+  id?: unknown;
+  includeClosed?: unknown;
+  limit?: unknown;
+}
+
+interface ExecContext {
+  agent?: { session?: { id?: string } };
+}
+
+const RUN_ID = 'projects-tool';
+/** List clamping (person_read 同款): default 20, hard cap 50. */
+const DEFAULT_LIMIT = 20;
+const MAX_LIMIT = 50;
+
+function fail(reason: string, hint?: string): { ok: false; reason: string; hint?: string; message: string } {
+  return { ok: false, reason, ...(hint ? { hint } : {}), message: hint ? `${reason}。${hint}` : reason };
+}
+
+function clean(v: unknown): string {
+  return String(v ?? '').trim();
+}
+
+/** Audit sink that must never break the tool (charter: stable metadata only —
+ *  只写 id 与 by，绝不写 topic/content）。 */
+function audit(deps: ProjectsToolDeps, entry: Record<string, unknown>): void {
+  try {
+    appendAuditLine(deps.dataDir + '/logs/heartbeat.jsonl', entry);
+  } catch { /* audit must never break the tool */ }
+}
+
+/** 画像 doc 现读（不许缓存），在 projects 分区找条目；同 id 落在别的分区也
+ *  要报出来，别静默当不存在。 */
+function findEntry(deps: ProjectsToolDeps, id: string):
+  | { entry: { validTo: string | null }; partition: string }
+  | { missing: true }
+  | { wrongPartition: string } {
+  const doc = loadProfile(deps.guard, profileFilePath(deps.dataDir));
+  for (const partition of PARTITIONS) {
+    const entry = doc.partitions[partition]?.entries.find((e) => e.id === id);
+    if (!entry) continue;
+    if (partition !== 'projects') return { wrongPartition: partition };
+    return { entry, partition };
+  }
+  return { missing: true };
+}
+
+/** 把一条 ProjectState + 画像条目拼成一行 list 输出（activeUntil 0 → null）。 */
+function rowOf(project: ProjectState, now: number, entry?: { topic: string; subTopic: string; content: string }): Record<string, unknown> {
+  const until = activeUntilOf(project);
+  return {
+    id: project.id,
+    status: statusOf(project, now),
+    topic: entry?.topic ?? '',
+    subTopic: entry?.subTopic ?? '',
+    content: entry?.content ?? '',
+    closedAt: project.closedAt,
+    closedBy: project.closedBy,
+    activeUntil: until === 0 ? null : until,
+  };
+}
+
+/** 门禁判定（注册块 `when` 与执行期 deps.isHomeSession 共用同一条规则，
+ *  导出成函数是让门禁可以单测）：home 会话（当前拍所出的会话）且非子代理。
+ *  与引擎室的 person 工具相反——本工具是给陪伴会话用的，引擎室反而看不见
+ *  它（preset allow-list 白名单制，agent-runtime.ts:152）。 */
+export function isProjectsHomeSession(
+  guard: PathGuard,
+  paths: WorkspacePaths,
+  session: { id?: string } | undefined,
+): boolean {
+  return !!session?.id
+    && session.id === homeSessionId(guard, paths)
+    && !isSubagentSession(session as HostSession);
+}
+
+export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
+  return {
+    name: 'projects',
+    description:
+      '进行中项目状态工具（陪伴会话专用）。action=list 列出项目及其状态' +
+      '（active 活跃 / dormant 休眠 / closed 已结案，含每条的 activeUntil 与结案信息，' +
+      'includeClosed=true 才带已结案的行，limit 默认 20、最多 50）；' +
+      'action=close 结案一个项目（id 必填，已结案的重复 close 幂等成功，不改变什么）；' +
+      'action=wake 唤醒一个已结案的项目（id 必填，未结案的项目无需唤醒）。' +
+      '结案与唤醒都会写进项目日志并可在以后回放；时间由系统取，不要自己编时间。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'close', 'wake'], description: 'list=列出，close=结案，wake=唤醒' },
+        id: { type: 'string', description: 'action=close/wake 时必填：项目条目 id（list 可查）' },
+        includeClosed: { type: 'boolean', description: 'action=list 可选：true=连已结案的项目一起返回' },
+        limit: { type: 'number', description: `action=list 可选：返回条数上限（默认 ${DEFAULT_LIMIT}，最多 ${MAX_LIMIT}）` },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          reason: { type: 'string' },
+          hint: { type: 'string' },
+          message: { type: 'string' },
+          changed: { type: 'boolean' },
+          rows: { type: 'array' },
+          counts: { type: 'object' },
+        },
+        required: ['ok'],
+        additionalProperties: false,
+      },
+      render: (_args: unknown, value: unknown) => {
+        const v = value as { message?: string };
+        return [{ type: 'text', text: String(v.message ?? '') }];
+      },
+    },
+    timeoutMs: 5000,
+    // close/wake go through commitOps (read-modify-write on profile.json +
+    // the projection); never parallel.
+    isConcurrencySafe: () => false,
+    async execute(rawArgs: unknown, exec?: unknown): Promise<unknown> {
+      // Execute-time gate (hosts without `when`; P0-3 兜底). A missing session
+      // keeps the gate open — direct callers/tests have none.
+      const session = (exec as ExecContext | undefined)?.agent?.session;
+      if (deps.isHomeSession && session?.id && !deps.isHomeSession(session)) {
+        try {
+          deps.onBlocked?.(session.id);
+        } catch { /* audit must never break the tool */ }
+        return fail('projects 工具只在陪伴主会话可用');
+      }
+      const a = (rawArgs ?? {}) as ProjectsToolArgs;
+      const action = clean(a.action);
+      if (action === 'list') return runList(a);
+      if (action === 'close') return runClose(a);
+      if (action === 'wake') return runWake(a);
+      return fail(`未知 action：${action || '（空）'}`, '可选值：list / close / wake');
+    },
+  };
+
+  /** action=list：投影 + 画像现读，逐条 statusOf。休眠行必须回（TOUCH 能把
+   *  它唤回，面板要看得见）；closed 行默认不带（includeClosed 才带），但带的
+   *  时候 content 也要回——面板靠它确认结案对象没找错。 */
+  function runList(a: ProjectsToolArgs): unknown {
+    const now = deps.getNow();
+    const loaded = loadProjectsState(deps.guard, deps.dataDir);
+    if (!loaded.ok) {
+      return fail('项目状态读取失败：' + String(loaded.reason ?? 'unreadable'), '状态文件损坏时先走 profile 侧的重建入口，不要反复重试');
+    }
+    const doc = loadProfile(deps.guard, profileFilePath(deps.dataDir));
+    const entries = new Map((doc.partitions.projects?.entries ?? []).map((e) => [e.id, e] as const));
+    const counts = { active: 0, dormant: 0, closed: 0 };
+    for (const project of loaded.state.projects) counts[statusOf(project, now)] += 1;
+    const includeClosed = a.includeClosed === true;
+    let limit = Number(a.limit);
+    if (!Number.isFinite(limit) || limit <= 0) limit = DEFAULT_LIMIT;
+    limit = Math.min(Math.floor(limit), MAX_LIMIT);
+    const rows = loaded.state.projects
+      .filter((project) => includeClosed || project.closedAt === null)
+      .slice(0, limit)
+      .map((project) => rowOf(project, now, entries.get(project.id)));
+    return {
+      ok: true,
+      rows,
+      counts,
+      message: `项目 ${loaded.state.projects.length} 条（活跃 ${counts.active} / 休眠 ${counts.dormant} / 已结案 ${counts.closed}），返回 ${rows.length} 行`,
+    };
+  }
+
+  /** action=close：画像条目必须存在、在 projects 分区、未作废（loadProfile
+   *  现读）；已结案的 id 幂等成功。CLOSE 由 commitOps 落 journal（权威），
+   *  投影经 persistWithJournal 跟进。时间取 getNow()，模型不可传时间。 */
+  function runClose(a: ProjectsToolArgs): unknown {
+    const id = clean(a.id);
+    if (!id) return fail('close 需要 id（用 projects list 查）');
+    // ① 目标存在 + 分区 + 未作废 —— 一律从磁盘现读，不许缓存 doc。
+    const found = findEntry(deps, id);
+    if ('missing' in found) return fail(`close 目标不存在：${id}（用 projects list 查）`);
+    if ('wrongPartition' in found) return fail(`close 只给 projects 分区的条目结案：${id} 在 ${found.wrongPartition} 分区`);
+    if (found.entry.validTo !== null) {
+      return fail(`close 目标已作废：${id}（validTo=${found.entry.validTo}）`, '作废条目不用结案');
+    }
+    // ② 幂等：投影里已结案的 id 直接成功，不再写第二条 CLOSE。
+    const loaded = loadProjectsState(deps.guard, deps.dataDir);
+    if (!loaded.ok) return fail('项目状态读取失败：' + String(loaded.reason ?? 'unreadable'));
+    const project = findProject(loaded.state, id);
+    if (project && project.closedAt !== null) {
+      return { ok: true, changed: false, id, message: '已结案，无需重复操作' };
+    }
+    // ③ CLOSE 落 journal（by 由代码定死，模型碰不到）。
+    const now = deps.getNow();
+    const outcome = commitOps(deps.guard, deps.dataDir, [], {
+      runId: RUN_ID,
+      policy: deps.policy,
+      now,
+      projectEvents: [{ type: 'close', id, at: new Date(now).toISOString(), by: 'chat-tool' }],
+    });
+    if (outcome.rejected.length !== 0) {
+      return fail(outcome.rejected[0]?.reason ?? 'store 拒绝了这条操作');
+    }
+    audit(deps, { event: 'project_close', runId: RUN_ID, id, by: 'chat-tool' satisfies ProjectClosedBy });
+    return { ok: true, changed: true, id, message: `已结案：${id}（closedBy=chat-tool，之后可以用 wake 唤醒）` };
+  }
+
+  /** action=wake：只允许唤醒 closedAt 非空的项目；未结案的 id（含投影里
+   *  没有的 id）一律拒绝——WAKE 是把结案撤销，不是续期。 */
+  function runWake(a: ProjectsToolArgs): unknown {
+    const id = clean(a.id);
+    if (!id) return fail('wake 需要 id（用 projects list 查）');
+    const loaded = loadProjectsState(deps.guard, deps.dataDir);
+    if (!loaded.ok) return fail('项目状态读取失败：' + String(loaded.reason ?? 'unreadable'));
+    const project = findProject(loaded.state, id);
+    if (!project || project.closedAt === null) {
+      return { ok: false, reason: '该项目未结案，无需唤醒' };
+    }
+    const now = deps.getNow();
+    const outcome = commitOps(deps.guard, deps.dataDir, [], {
+      runId: RUN_ID,
+      policy: deps.policy,
+      now,
+      projectEvents: [{ type: 'wake', id, at: new Date(now).toISOString() }],
+    });
+    if (outcome.rejected.length !== 0) {
+      return fail(outcome.rejected[0]?.reason ?? 'store 拒绝了这条操作');
+    }
+    audit(deps, { event: 'project_wake', runId: RUN_ID, id, by: 'chat-tool' });
+    return { ok: true, changed: true, id, message: `已唤醒：${id}（回到未结案状态，续期照旧走 person_write 的 TOUCH）` };
+  }
+}

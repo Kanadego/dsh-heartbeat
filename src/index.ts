@@ -36,6 +36,7 @@ import { createProfileTools } from './profile/person-tool.js';
 import { createPersonFallbackGuard } from './profile/fallback-guard.js';
 import { buildExcerptTool } from './excerpt/tool.js';
 import { excerptFilePath } from './excerpt/excerpt.js';
+import { buildProjectsTool, isProjectsHomeSession } from './profile/projects-tool.js';
 import { startBilibiliSource } from './sources/bilibili.js';
 
 export const name = 'heartbeat';
@@ -169,6 +170,8 @@ export const Config = z.object({
   notepadTool: z.boolean().default(true),
   /** v2.0.0 摘抄本工具：留句子和小事的地方（默认开）。 */
   excerptTool: z.boolean().default(true),
+  /** v2.5.0 项目状态工具：陪伴会话的 list/close/wake（默认开）。 */
+  projectsTool: z.boolean().default(true),
   /** v1.8.0 引擎室追加工具：逗号分隔的全局工具名，存在才加入白名单（bili 压缩工具自动探测，无需手填）。 */
   extraTools: z.string().default(''),
   /**
@@ -195,6 +198,7 @@ export interface HeartbeatConfig {
   seedReportTool?: boolean;
   notepadTool?: boolean;
   excerptTool?: boolean;
+  projectsTool?: boolean;
   extraTools?: string;
   /** v2.2.1-native.1: vision engine ('' = vision.json → built-in auto). */
   visionEngine?: string;
@@ -739,6 +743,34 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
   // nobody can read is not a notebook. The ledger is the other plaintext file.
   if (config.excerptTool !== false) {
     registerGlobalTool('excerpt', () => buildExcerptTool(guard, excerptFilePath(paths.dataDir)));
+  }
+
+  // ── 项目状态 (v2.5.0 批次5 s1): list/close/wake for the COMPANION session ─
+  // DESIGN-NEXT §8 (批次5 第 211 行) / §9-B7 (第 285 行)：结案入口之一是陪伴
+  // 会话的工具（panel/rpc 在 s2/s3），引擎室不做结案——它的 preset allow-list
+  // 是白名单制（buildEngineRoomAllowList，agent-runtime.ts:152），全局新工具
+  // 默认不在名单里，无需改动。每次改变写 CLOSE/WAKE（journal 权威 + 加密投影）。
+  // 2.3.0 P0-3 同款双层门禁：`when` 判「home 会话且非子代理」，老宿主没有
+  // ToolRegistrationOptions 时退化为执行期检查（deps.isHomeSession）。
+  if (config.projectsTool !== false) {
+    const projectsAllowed = (session: { id?: string } | undefined): boolean =>
+      isProjectsHomeSession(guard, paths, session);
+    registerGlobalTool(
+      'projects',
+      () => buildProjectsTool({
+        guard,
+        dataDir: paths.dataDir,
+        policy,
+        getNow: () => Date.now(),
+        isHomeSession: (session) => projectsAllowed(session),
+        onBlocked: (sessionId) => {
+          try {
+            appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'projects_tool_blocked', sessionId });
+          } catch { /* audit must never break the tool */ }
+        },
+      }),
+      (context) => projectsAllowed((context as { agent?: { session?: { id?: string } } }).agent?.session),
+    );
   }
 
   // §7 main loop: dedicated session/agent + timer (first beat after 15s).
