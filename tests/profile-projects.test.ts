@@ -19,6 +19,8 @@ import {
   PROJECTS_STATE_FILE,
   PROJECTS_STATE_VERSION,
   PROJECTS_TTL_DAYS,
+  PROJECTS_TTL_DEFAULT,
+  resolveProjectsTtlDays,
   PROJECT_SOURCES,
   activeUntilOf,
   applyClose,
@@ -272,24 +274,24 @@ test('parse 幂等：规范化后再 parse 结果不变', () => {
 // ---------------------------------------------------------------- 5. activeUntil 算术
 
 test('activeUntil：只有 chat 在 T → T+14d；只有 screen 在 T → T+7d', () => {
-  assert.equal(activeUntilOf(project({ lastBySource: { chat: iso(0) } })), T + 14 * DAY);
-  assert.equal(activeUntilOf(project({ lastBySource: { screen: iso(0) } })), T + 7 * DAY);
+  assert.equal(activeUntilOf(project({ lastBySource: { chat: iso(0) } }), guard, workspace().dataDir), T + 14 * DAY);
+  assert.equal(activeUntilOf(project({ lastBySource: { screen: iso(0) } }), guard, workspace().dataDir), T + 7 * DAY);
 });
 
 test('activeUntil：chat@T + screen@T+3d → T+14d（取 max 而非取哪个来源）', () => {
   // chat: T+14d；screen: T+3d+7d = T+10d。max = T+14d。
   const p = project({ lastBySource: { chat: iso(0), screen: iso(3) } });
-  assert.equal(activeUntilOf(p), T + 14 * DAY);
+  assert.equal(activeUntilOf(p, guard, workspace().dataDir), T + 14 * DAY);
 });
 
 test('activeUntil：chat@T + screen@T+12d → T+19d（杀死「只取第一个来源」的错实现）', () => {
   // chat: T+14d；screen: T+12d+7d = T+19d。max = T+19d。
   const p = project({ lastBySource: { chat: iso(0), screen: iso(12) } });
-  assert.equal(activeUntilOf(p), T + 19 * DAY);
+  assert.equal(activeUntilOf(p, guard, workspace().dataDir), T + 19 * DAY);
   // 只取第一个来源会得 T+14d，只取最近来源会得 screen 的 T+19d——两条都无法证明 max，
   // 所以再补一条「最近来源更早、但另一来源 TTL 更长」的用例。
   const q = project({ lastBySource: { chat: iso(0), screen: iso(-3) } });
-  assert.equal(activeUntilOf(q), T + 14 * DAY);
+  assert.equal(activeUntilOf(q, guard, workspace().dataDir), T + 14 * DAY);
 });
 
 test('activeUntil：五个来源全给 → 取最大；无来源 → 0', () => {
@@ -297,31 +299,31 @@ test('activeUntil：五个来源全给 → 取最大；无来源 → 0', () => {
     lastBySource: { chat: iso(0), hand: iso(1), ledger: iso(2), screen: iso(3), browse: iso(13) },
   });
   // browse: T+13d+7d = T+20d，最大。
-  assert.equal(activeUntilOf(p), T + 20 * DAY);
-  assert.equal(activeUntilOf(project()), 0);
+  assert.equal(activeUntilOf(p, guard, workspace().dataDir), T + 20 * DAY);
+  assert.equal(activeUntilOf(project(), guard, workspace().dataDir), 0);
   // lastWanderedAt 绝不参与
-  assert.equal(activeUntilOf(project({ lastWanderedAt: iso(30) })), 0);
+  assert.equal(activeUntilOf(project({ lastWanderedAt: iso(30) }), guard, workspace().dataDir), 0);
 });
 
 // ---------------------------------------------------------------- 6. 三态
 
 test('三态边界：now === activeUntil → dormant；now = activeUntil-1 → active', () => {
   const p = project({ lastBySource: { chat: iso(0) } });
-  const until = activeUntilOf(p);
-  assert.equal(statusOf(p, until), 'dormant');
-  assert.equal(isActive(p, until), false);
-  assert.equal(isDormant(p, until), true);
-  assert.equal(statusOf(p, until - 1), 'active');
-  assert.equal(isActive(p, until - 1), true);
-  assert.equal(isDormant(p, until - 1), false);
+  const until = activeUntilOf(p, guard, workspace().dataDir);
+  assert.equal(statusOf(p, until, guard, workspace().dataDir), 'dormant');
+  assert.equal(isActive(p, until, guard, workspace().dataDir), false);
+  assert.equal(isDormant(p, until, guard, workspace().dataDir), true);
+  assert.equal(statusOf(p, until - 1, guard, workspace().dataDir), 'active');
+  assert.equal(isActive(p, until - 1, guard, workspace().dataDir), true);
+  assert.equal(isDormant(p, until - 1, guard, workspace().dataDir), false);
 });
 
 test('已结案优先于时间判定：closedAt 非 null → closed，即便还在 TTL 内', () => {
   const p = applyClose(project({ lastBySource: { chat: iso(0) } }), iso(1), 'panel');
   assert.equal(isClosed(p), true);
-  assert.equal(statusOf(p, T + 2 * DAY), 'closed');
-  assert.equal(isActive(p, T + 2 * DAY), false);
-  assert.equal(isDormant(p, T + 2 * DAY), false);
+  assert.equal(statusOf(p, T + 2 * DAY, guard, workspace().dataDir), 'closed');
+  assert.equal(isActive(p, T + 2 * DAY, guard, workspace().dataDir), false);
+  assert.equal(isDormant(p, T + 2 * DAY, guard, workspace().dataDir), false);
 });
 
 // ---------------------------------------------------------------- 7. 到期不结案
@@ -329,9 +331,9 @@ test('已结案优先于时间判定：closedAt 非 null → closed，即便还�
 test('到期不结案：早过期的项目 statusOf=dormant 且 closedAt 仍为 null', () => {
   const p = project({ lastBySource: { chat: iso(0) }, closedAt: null });
   const later = T + 400 * DAY;
-  assert.equal(statusOf(p, later), 'dormant');
+  assert.equal(statusOf(p, later, guard, workspace().dataDir), 'dormant');
   assert.equal(p.closedAt, null);
-  assert.equal(statusOf(p, later), 'dormant'); // 判定不产生副作用
+  assert.equal(statusOf(p, later, guard, workspace().dataDir), 'dormant'); // 判定不产生副作用
   assert.equal(p.closedAt, null);
 });
 
@@ -453,10 +455,10 @@ test('常量自洽', () => {
   assert.equal(MAX_TOUCHES_PER_RUN, 3);
   assert.deepEqual([...PROJECT_SOURCES], ['chat', 'hand', 'ledger', 'screen', 'browse']);
   for (const source of ['chat', 'hand', 'ledger'] as const) {
-    assert.equal(ttlDaysFor(source), PROJECTS_TTL_DAYS);
+    assert.equal(ttlDaysFor(source, guard, workspace().dataDir), PROJECTS_TTL_DAYS);
   }
   for (const source of ['screen', 'browse'] as const) {
-    assert.equal(ttlDaysFor(source), HALF_TTL_DAYS);
+    assert.equal(ttlDaysFor(source, guard, workspace().dataDir), HALF_TTL_DAYS);
   }
 });
 
@@ -478,4 +480,57 @@ test('状态文件里不含正文类字段（不复制画像内容）', () => {
   });
   const keys = Object.keys(at(r.state.projects, 0));
   for (const banned of ['content', 'topic', 'quote']) assert.equal(keys.includes(banned), false);
+});
+
+
+// ---------------------------------------------------------------- 11. 批次5：TTL policy 可调（resolveProjectsTtlDays）
+
+const policyFile = (): string => path.join(workspace().settingsDir, 'policy.json');
+
+function writePolicy(v: unknown): void {
+  fs.mkdirSync(workspace().settingsDir, { recursive: true });
+  fs.writeFileSync(policyFile(), JSON.stringify({ profile: { projectsTtlDays: v } }), 'utf8');
+}
+
+test('resolveProjectsTtlDays：缺省回 14（PROJECTS_TTL_DEFAULT 即 PROJECTS_TTL_DAYS）', () => {
+  assert.equal(PROJECTS_TTL_DEFAULT, 14);
+  assert.equal(resolveProjectsTtlDays(guard, workspace().dataDir), PROJECTS_TTL_DEFAULT);
+});
+
+test('resolveProjectsTtlDays：合法 30 生效——满档来源 activeUntil 按 30 天算，半档恒 7', () => {
+  writePolicy(30);
+  assert.equal(resolveProjectsTtlDays(guard, workspace().dataDir), 30);
+  for (const source of ['chat', 'hand', 'ledger'] as const) {
+    assert.equal(ttlDaysFor(source, guard, workspace().dataDir), 30, `source=${source} 读 policy 现值`);
+  }
+  // screen/browse 恒半 TTL（DESIGN-NEXT §9-B4 没给面板调节项）。
+  for (const source of ['screen', 'browse'] as const) {
+    assert.equal(ttlDaysFor(source, guard, workspace().dataDir), HALF_TTL_DAYS, `source=${source} 恒半档`);
+  }
+  // activeUntilOf 跟着变 30 天。
+  assert.equal(activeUntilOf(project({ lastBySource: { chat: iso(0) } }), guard, workspace().dataDir), T + 30 * DAY);
+  assert.equal(activeUntilOf(project({ lastBySource: { screen: iso(0) } }), guard, workspace().dataDir), T + 7 * DAY);
+});
+
+test('resolveProjectsTtlDays：0、61、负数、非整数、字符串、布尔、null、损坏 JSON、空文件都回 14', () => {
+  fs.mkdirSync(workspace().settingsDir, { recursive: true });
+  for (const bad of [0, 61, -5, 14.5, 'abc', true, null]) {
+    writePolicy(bad);
+    assert.equal(resolveProjectsTtlDays(guard, workspace().dataDir), PROJECTS_TTL_DEFAULT, `bad=${String(bad)} 必须回默认`);
+  }
+  fs.writeFileSync(policyFile(), '{oops 损坏', 'utf8');
+  assert.equal(resolveProjectsTtlDays(guard, workspace().dataDir), PROJECTS_TTL_DEFAULT, '损坏 JSON 回默认');
+  fs.writeFileSync(policyFile(), '', 'utf8');
+  assert.equal(resolveProjectsTtlDays(guard, workspace().dataDir), PROJECTS_TTL_DEFAULT, '空文件 JSON.parse 抛也回默认');
+});
+
+test('批次5 接线后：isActive/isDormant/statusOf 也随 policy 现值走', () => {
+  writePolicy(30);
+  const p = project({ lastBySource: { chat: iso(0) } });
+  const until = activeUntilOf(p, guard, workspace().dataDir);
+  assert.equal(until, T + 30 * DAY);
+  assert.equal(statusOf(p, until, guard, workspace().dataDir), 'dormant');
+  assert.equal(statusOf(p, until - 1, guard, workspace().dataDir), 'active');
+  assert.equal(isActive(p, until - 1, guard, workspace().dataDir), true);
+  assert.equal(isDormant(p, until, guard, workspace().dataDir), true);
 });

@@ -32,6 +32,7 @@ import { correctionsFilePath, ledgerFilePath } from './ledger/ledger.js';
 import { runBookDoneMigrations } from './ledger/archive.js';
 import { buildNotepadTool } from './notepad/tool.js';
 import { notepadFilePath } from './notepad/store.js';
+import { resolveProjectsTtlDays } from './profile/projects.js';
 import { createProfileTools } from './profile/person-tool.js';
 import { createPersonFallbackGuard } from './profile/fallback-guard.js';
 import { buildExcerptTool } from './excerpt/tool.js';
@@ -587,10 +588,23 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
     visionEngine: visionEngineUiRef,
     concludeSilentTurn: concludeSilentTurnRef,
     psyEnabled: getRuntime().policy.profile.psyEnabled,
+    // 项目活跃 TTL（批次5，DESIGN §9-B3）：policy 用户层字段，每次现读，
+    // 所以这里直接给 resolver 的现值而不是内存 ref。
+    projectsTtlDays: resolveProjectsTtlDays(guard, paths.dataDir),
     quietStart: getRuntime().policy.gate.quietHours.start,
     quietEnd: getRuntime().policy.gate.quietHours.end,
   });
-  const uiSet = (patch: UiConfig & { psyEnabled?: boolean; quietStart?: string; quietEnd?: string }): void => {
+  const uiSet = (patch: UiConfig & { psyEnabled?: boolean; quietStart?: string; quietEnd?: string; projectsTtlDays?: number }): void => {
+    // 项目活跃 TTL（批次5，DESIGN §9-B3）：与 psyEnabled 同理走 policy 用户层。
+    // 非整数或不在 [1,60] 直接 throw —— rpc 'config.set' 的 catch 会转成
+    // bad-request。TTL 每次计算现读，落盘即生效，无需内存 ref。
+    if (patch.projectsTtlDays !== undefined) {
+      const ttl = patch.projectsTtlDays;
+      if (typeof ttl !== 'number' || !Number.isInteger(ttl) || ttl < 1 || ttl > 60) {
+        throw new Error('projectsTtlDays must be an integer within [1, 60]');
+      }
+      updateUserPolicy(guard, paths.settingsDir, { profile: { projectsTtlDays: ttl } });
+    }
     if (typeof patch.psyEnabled === 'boolean') {
       updateUserPolicy(guard, paths.settingsDir, { profile: { psyEnabled: patch.psyEnabled } });
       getRuntime().policy.profile.psyEnabled = patch.psyEnabled;

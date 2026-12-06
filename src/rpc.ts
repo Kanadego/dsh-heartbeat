@@ -37,6 +37,14 @@ import {
   seedsFilePath,
 } from './seeds/pool.js';
 import { loadProfile, profileFilePath } from './profile/store.js';
+import { commitOps } from './profile/commit.js';
+import {
+  activeUntilOf,
+  findProject,
+  isClosed,
+  loadProjectsState,
+  statusOf,
+} from './profile/projects.js';
 import { buildDigest } from './profile/digest.js';
 import {
   CORRECTIONS_DONE_HEADER,
@@ -485,7 +493,7 @@ function buildEndpoints(deps: Omit<RpcDeps, 'ctx'>, isLive: (sessionId: string) 
         return err('bad-request', 'config.set needs a patch object');
       }
       const keys = Object.keys(patch).filter((k) =>
-        ['intervalMin', 'maxDailySend', 'timeInjectMin', 'statusbar', 'idleMode', 'tokenSaver', 'visionEngine', 'concludeSilentTurn', 'psyEnabled', 'quietStart', 'quietEnd'].includes(k),
+        ['intervalMin', 'maxDailySend', 'timeInjectMin', 'statusbar', 'idleMode', 'tokenSaver', 'visionEngine', 'concludeSilentTurn', 'psyEnabled', 'quietStart', 'quietEnd', 'projectsTtlDays'].includes(k),
       );
       if (keys.length === 0) return err('bad-request', 'config.set has no recognized field');
       try {
@@ -497,6 +505,88 @@ function buildEndpoints(deps: Omit<RpcDeps, 'ctx'>, isLive: (sessionId: string) 
       return ok(deps.ui.get());
     },
 
+    // ── 项目视图三端点（批次5，DESIGN-NEXT §8）───────────────────────────
+    // 只读 list 携带画像 content，close/wake 是写操作 —— 都不进 GATE_SAFE，
+    // 必须走 /api 门禁（与 profile.* 同一待遇）。
+
+    'projects.list'(p) {
+      const includeClosed = p.includeClosed === true;
+      const rawLimit = p.limit === undefined ? 20 : Number(p.limit);
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+        return err('bad-request', 'limit 必须是 1-50 的整数（缺省 20）');
+      }
+      const now = Date.now();
+      const proj = loadProjectsState(guard, paths.dataDir);
+      const doc = loadProfile(guard, profileFilePath(paths.dataDir));
+      const entryById = new Map(doc.partitions.projects.entries.map((e) => [e.id, e] as const));
+      const rows = proj.state.projects
+        .filter((pr) => includeClosed || !isClosed(pr))
+        .map((pr) => {
+          const entry = entryById.get(pr.id);
+          const until = activeUntilOf(pr, guard, paths.dataDir);
+          return {
+            id: pr.id,
+            status: statusOf(pr, now, guard, paths.dataDir),
+            topic: entry?.topic ?? null,
+            subTopic: entry?.subTopic ?? null,
+            content: entry?.content ?? null,
+            closedAt: pr.closedAt,
+            closedBy: pr.closedBy,
+            // 无任何来源 → activeUntilOf=0：用 null 表达「从未活跃」，不是 1970。
+            activeUntil: until === 0 ? null : new Date(until).toISOString(),
+          };
+        });
+      const counts = { active: 0, dormant: 0, closed: 0 };
+      for (const pr of proj.state.projects) counts[statusOf(pr, now, guard, paths.dataDir)] += 1;
+      return ok({ projects: rows.slice(0, rawLimit), total: rows.length, counts });
+    },
+
+    'projects.close'(p) {
+      const id = typeof p.id === 'string' ? p.id.trim() : '';
+      if (!id) return err('bad-request', 'projects.close 需要项目 id');
+      // 目标必须是画像 projects 分区里的有效条目（不存在/已作废 → not-found）。
+      const doc = loadProfile(guard, profileFilePath(paths.dataDir));
+      const entry = doc.partitions.projects.entries.find((e) => e.id === id && e.validTo === null);
+      if (!entry) return err('not-found', `画像 projects 分区没有这个有效条目：${id}`);
+      const target = findProject(loadProjectsState(guard, paths.dataDir).state, id);
+      if (!target) return err('not-found', `项目状态里没有这个进行中的项目：${id}`);
+      // 幂等：已结案原样 ok，不重复写事件、不清 lastBySource（与陪伴会话工具同一套语义）。
+      if (isClosed(target)) {
+        return ok({ id, status: 'closed', closedAt: target.closedAt, closedBy: target.closedBy, already: true });
+      }
+      const at = new Date().toISOString();
+      commitOps(guard, paths.dataDir, [], {
+        runId: 'rpc',
+        policy,
+        now: Date.now(),
+        projectEvents: [{ type: 'close', id, at, by: 'rpc' }],
+      });
+      // 审计只记 id/来源，不写正文。
+      appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'project_close', runId: 'rpc', id, by: 'rpc' });
+      return ok({ id, status: 'closed', closedAt: at, closedBy: 'rpc' });
+    },
+
+    'projects.wake'(p) {
+      const id = typeof p.id === 'string' ? p.id.trim() : '';
+      if (!id) return err('bad-request', 'projects.wake 需要项目 id');
+      const doc = loadProfile(guard, profileFilePath(paths.dataDir));
+      const entry = doc.partitions.projects.entries.find((e) => e.id === id && e.validTo === null);
+      if (!entry) return err('not-found', `画像 projects 分区没有这个有效条目：${id}`);
+      const target = findProject(loadProjectsState(guard, paths.dataDir).state, id);
+      if (!target) return err('not-found', `项目状态里没有这个项目：${id}`);
+      // 只对已结案的项目有效：未结案 → bad-request（幂等面：唤醒一个开着的项目没有意义）。
+      if (!isClosed(target)) return err('bad-request', `项目未结案，无需唤醒：${id}`);
+      const at = new Date().toISOString();
+      commitOps(guard, paths.dataDir, [], {
+        runId: 'rpc',
+        policy,
+        now: Date.now(),
+        projectEvents: [{ type: 'wake', id, at }],
+      });
+      appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'project_wake', runId: 'rpc', id, by: 'rpc' });
+      const after = findProject(loadProjectsState(guard, paths.dataDir).state, id);
+      return ok({ id, status: after ? statusOf(after, Date.now(), guard, paths.dataDir) : 'active' });
+    },
     'profile.digest'() {
       const d = buildDigest(guard, paths, policy, {});
       return ok({

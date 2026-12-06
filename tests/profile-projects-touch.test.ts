@@ -262,7 +262,7 @@ test('端到端：两次 TOUCH（相隔 10 天）→ 加密 projects-state.json 
   assert.equal(project!.lastBySource.chat, iso(newer), '取较新的证据时间');
 
   // activeUntilOf = 较新时间 + 14 天（chat 是满 TTL）
-  assert.equal(activeUntilOf(project!), Date.parse(iso(newer)) + PROJECTS_TTL_DAYS * DAY_MS);
+  assert.equal(activeUntilOf(project!, guard, paths.dataDir), Date.parse(iso(newer)) + PROJECTS_TTL_DAYS * DAY_MS);
 });
 
 test('端到端：journal 同一行同时带 entries 与 projects，且 seq 恰好 +1；纯画像写入后 seq 不变', async () => {

@@ -323,7 +323,8 @@ function buildPersonWriteTool(deps: ProfileToolDeps): unknown {
           },
           touches,
         );
-        const untilIso = new Date(activeUntilOf(summed)).toISOString();
+        // 批次5：TTL 现读 policy，调用点带上轮次上下文的 guard/dataDir。
+        const untilIso = new Date(activeUntilOf(summed, ctx.guard, ctx.dataDir)).toISOString();
         const sourceText = [...new Set(touches.map((t) => t.source))].join('、');
         return {
           ok: true,

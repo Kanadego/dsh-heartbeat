@@ -95,11 +95,11 @@ function findEntry(deps: ProjectsToolDeps, id: string):
 }
 
 /** 把一条 ProjectState + 画像条目拼成一行 list 输出（activeUntil 0 → null）。 */
-function rowOf(project: ProjectState, now: number, entry?: { topic: string; subTopic: string; content: string }): Record<string, unknown> {
-  const until = activeUntilOf(project);
+function rowOf(project: ProjectState, now: number, guard: PathGuard, dataDir: string, entry?: { topic: string; subTopic: string; content: string }): Record<string, unknown> {
+  const until = activeUntilOf(project, guard, dataDir);
   return {
     id: project.id,
-    status: statusOf(project, now),
+    status: statusOf(project, now, guard, dataDir),
     topic: entry?.topic ?? '',
     subTopic: entry?.subTopic ?? '',
     content: entry?.content ?? '',
@@ -199,7 +199,7 @@ export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
     const doc = loadProfile(deps.guard, profileFilePath(deps.dataDir));
     const entries = new Map((doc.partitions.projects?.entries ?? []).map((e) => [e.id, e] as const));
     const counts = { active: 0, dormant: 0, closed: 0 };
-    for (const project of loaded.state.projects) counts[statusOf(project, now)] += 1;
+    for (const project of loaded.state.projects) counts[statusOf(project, now, deps.guard, deps.dataDir)] += 1;
     const includeClosed = a.includeClosed === true;
     let limit = Number(a.limit);
     if (!Number.isFinite(limit) || limit <= 0) limit = DEFAULT_LIMIT;
@@ -207,7 +207,7 @@ export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
     const rows = loaded.state.projects
       .filter((project) => includeClosed || project.closedAt === null)
       .slice(0, limit)
-      .map((project) => rowOf(project, now, entries.get(project.id)));
+      .map((project) => rowOf(project, now, deps.guard, deps.dataDir, entries.get(project.id)));
     return {
       ok: true,
       rows,

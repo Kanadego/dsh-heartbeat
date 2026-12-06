@@ -7,8 +7,9 @@
 //    所以这里没有任何回放/落盘编排，只有形状、校验与纯函数。
 // 2. 画像条目（ProfileDoc / ProfileEntry）一个字段都不动：不在 ProfileEntry 上加
 //    activeUntil / 结案标记。寿命状态全部住在本模块的状态文件里。
-// 3. TTL 本批写死常量（PROJECTS_TTL_DAYS / HALF_TTL_DAYS），批次5 接 policy 时照
-//    `src/profile/snapshot.ts` 的 `resolveRetentionDays` 读法改成可配置；改动前先打招呼。
+// 3. TTL：满档常量 PROJECTS_TTL_DAYS（批次4 写死的值）仍是默认；批次5 已按
+//    批次5 计划接线——policy 用户层 profile.projectsTtlDays（1–60，见
+//    resolveProjectsTtlDays），screen/browse 半档 HALF_TTL_DAYS 保持写死。
 //
 // 另外两条实现口径（评审会按这里查）：
 //
@@ -23,6 +24,7 @@ import path from 'node:path';
 import type { PathGuard } from '../core/path-guard.js';
 import type { ProjectEvent } from './types.js';
 import { loadJson, saveJson } from '../vault/vault.js';
+import { USER_POLICY_FILE } from '../config/load.js';
 
 /** 数据文件名（dataDir 相对）——burn-list / migrate / store 都会引用这个常量，别写成内联字符串。 */
 export const PROJECTS_STATE_FILE = 'projects-state.json';
@@ -32,6 +34,11 @@ export const PROJECTS_STATE_VERSION = 1;
 export const PROJECTS_TTL_DAYS = 14;
 /** 半 TTL：screen / browse，且不参与结案判断（DESIGN §9-B4）。 */
 export const HALF_TTL_DAYS = 7;
+/** 面板可调的项目活跃 TTL 缺省（DESIGN-NEXT §9-B3）：即 PROJECTS_TTL_DAYS 的值，
+ *  单独导出给 resolveProjectsTtlDays 当回默认用——一处口径，两处引用。 */
+export const PROJECTS_TTL_DEFAULT = PROJECTS_TTL_DAYS;
+/** policy 用户层可调上限（DESIGN-NEXT §9-B3）：[1, 60]，越界一律回默认。 */
+const PROJECTS_TTL_MAX_DAYS = 60;
 /** 单轮 TOUCH 上限（DESIGN §9-B5），TOUCH 入口直接引用它。 */
 export const MAX_TOUCHES_PER_RUN = 3;
 
@@ -40,19 +47,42 @@ const DAY_MS = 86_400_000;
 export const PROJECT_SOURCES = ['chat', 'hand', 'ledger', 'screen', 'browse'] as const;
 export type ProjectSource = (typeof PROJECT_SOURCES)[number];
 
-/** 该来源计几天 TTL。 */
-export function ttlDaysFor(source: ProjectSource): number {
+/**
+ * 面板可调的项目活跃 TTL（DESIGN-NEXT §9-B3）：读 policy 用户层
+ * profile.projectsTtlDays，[1, 60]，越界/损坏/缺失一律回默认 14。
+ * 读法照 `src/profile/snapshot.ts` 的 resolveRetentionDays——不进 Policy
+ * 类型、不过 assertPolicy，fail-open：TTL 档位错误只影响窗口计算，不值得
+ * fail-closed 拦启动（批次4 在头注释里预留的就是这条路）。
+ */
+export function resolveProjectsTtlDays(guard: PathGuard, dataDir: string): number {
+  const file = path.join(dataDir, 'settings', USER_POLICY_FILE);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(guard.assert(file), 'utf8'));
+  } catch {
+    return PROJECTS_TTL_DEFAULT;
+  }
+  const v = (raw as { profile?: { projectsTtlDays?: unknown } } | null)?.profile?.projectsTtlDays;
+  if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < 1 || v > PROJECTS_TTL_MAX_DAYS) {
+    return PROJECTS_TTL_DEFAULT;
+  }
+  return v;
+}
+
+/** 该来源计几天 TTL。批次5 起 chat/hand/ledger 读 policy 现值（screen/browse 恒半档）。 */
+export function ttlDaysFor(source: ProjectSource, guard: PathGuard, dataDir: string): number {
   switch (source) {
     case 'chat':
     case 'hand':
     case 'ledger':
-      return PROJECTS_TTL_DAYS;
+      return resolveProjectsTtlDays(guard, dataDir);
     case 'screen':
     case 'browse':
+      // 半档不参与面板调节（DESIGN-NEXT §9-B4 没给调节项），保持写死。
       return HALF_TTL_DAYS;
     default:
       // 越界输入（JSON 里混进的未知来源）不抛，按满 TTL 兜底；真来源永远走上面两支。
-      return PROJECTS_TTL_DAYS;
+      return resolveProjectsTtlDays(guard, dataDir);
   }
 }
 
@@ -326,38 +356,39 @@ export function saveProjectsState(guard: PathGuard, dataDir: string, state: Proj
   saveJson(guard, path.join(dataDir, PROJECTS_STATE_FILE), canonicalState(state));
 }
 
-/** 该项目的活跃截止时刻（epoch ms）= max(每个已记来源的 lastBySource + 该来源 TTL)。无来源 → 0。 */
-export function activeUntilOf(project: ProjectState): number {
+/** 该项目的活跃截止时刻（epoch ms）= max(每个已记来源的 lastBySource + 该来源 TTL)。无来源 → 0。
+ *  批次5：TTL 档位现读 policy（guard+dataDir 必传，编译期挡住漏传的调用点）。 */
+export function activeUntilOf(project: ProjectState, guard: PathGuard, dataDir: string): number {
   let until = 0;
   for (const source of PROJECT_SOURCES) {
     const at = project.lastBySource[source];
     const ms = asTimeMs(at);
     if (ms === null) continue;
-    const candidate = ms + ttlDaysFor(source) * DAY_MS;
+    const candidate = ms + ttlDaysFor(source, guard, dataDir) * DAY_MS;
     if (candidate > until) until = candidate;
   }
   return until;
 }
 
 /** 未结案 && now < activeUntilOf（相等即休眠）。 */
-export function isActive(project: ProjectState, now: number): boolean {
+export function isActive(project: ProjectState, now: number, guard: PathGuard, dataDir: string): boolean {
   if (isClosed(project)) return false;
-  return now < activeUntilOf(project);
+  return now < activeUntilOf(project, guard, dataDir);
 }
 
 /** 未结案 && now >= activeUntilOf（等于就是休眠，别再留一格歧义）。 */
-export function isDormant(project: ProjectState, now: number): boolean {
+export function isDormant(project: ProjectState, now: number, guard: PathGuard, dataDir: string): boolean {
   if (isClosed(project)) return false;
-  return now >= activeUntilOf(project);
+  return now >= activeUntilOf(project, guard, dataDir);
 }
 
 export function isClosed(project: ProjectState): boolean {
   return project.closedAt !== null;
 }
 
-export function statusOf(project: ProjectState, now: number): ProjectStatus {
+export function statusOf(project: ProjectState, now: number, guard: PathGuard, dataDir: string): ProjectStatus {
   if (isClosed(project)) return 'closed';
-  return isActive(project, now) ? 'active' : 'dormant';
+  return isActive(project, now, guard, dataDir) ? 'active' : 'dormant';
 }
 
 /**
