@@ -9,7 +9,7 @@ import { loadPolicy } from '../src/config/load.js';
 import type { Policy } from '../src/config/schema.js';
 import { loadProfileSchema } from '../src/profile/schema.js';
 import { emptyProfile, type InboxItem } from '../src/profile/types.js';
-import { materializeEvidence, parseProposedOps } from '../src/profile/shapes.js';
+import { materializeEvidence, parseProposedOps, tryParseJournalRecord } from '../src/profile/shapes.js';
 import {
   applyOpsToDoc,
   journalFilePath,
@@ -144,4 +144,69 @@ test('③A journal: a corrupt v2 line is counted as badRecords, not silently app
   assert.equal(replayed.records, 2);
   assert.equal(replayed.badRecords, 1);
   assert.equal(replayed.truncatedTail, 0);
+});
+
+// ── v2.5: journal records carry project events (parse boundary) ─────────────
+// tryParseJournalRecord is the ONLY reader of the field. These pin its four
+// rules: all three event types parse, an old line's key set is untouched, and
+// any malformed event array makes the WHOLE line unreadable (null) rather than
+// silently dropping an event — a dropped event would decouple seq from the
+// journal's event count.
+
+test('v2.5 journal: all three project event types parse back, in order', () => {
+  const events = [
+    { type: 'touch', id: 'proj-alpha', touches: [{ source: 'chat', at: '2026-12-01T10:00:00.000Z', ref: 'logs/heartbeat.jsonl#a' }] },
+    { type: 'close', id: 'proj-alpha', at: '2026-12-02T10:00:00.000Z', by: 'panel' },
+    { type: 'wake', id: 'proj-alpha', at: '2026-12-03T10:00:00.000Z' },
+  ];
+  const parsed = tryParseJournalRecord({ ts: '2026-12-03T10:00:00.000Z', runId: 'r1', applied: [], rejected: [], v: 2, entries: [], projects: events });
+  assert.ok(parsed, 'a valid line must parse');
+  assert.deepEqual(parsed.projects, events);
+});
+
+test('v2.5 journal: a line without project events keeps its exact old key set', () => {
+  const legacy = tryParseJournalRecord({ ts: '2026-12-03T10:00:00.000Z', runId: 'r1', applied: [], rejected: [] });
+  assert.ok(legacy);
+  assert.deepEqual(Object.keys(legacy).sort(), ['applied', 'rejected', 'runId', 'ts']);
+  assert.equal('projects' in legacy, false);
+
+  // an EMPTY array is not an event batch: same old key set, no seq tick
+  const emptyBatch = tryParseJournalRecord({ ts: '2026-12-03T10:00:00.000Z', runId: 'r1', applied: [], rejected: [], v: 2, entries: [], projects: [] });
+  assert.ok(emptyBatch);
+  assert.equal('projects' in emptyBatch, false);
+  assert.deepEqual(Object.keys(emptyBatch).sort(), ['applied', 'entries', 'rejected', 'runId', 'ts', 'v']);
+});
+
+test('v2.5 journal: four malformed project shapes make the line unreadable', () => {
+  const base = { ts: '2026-12-03T10:00:00.000Z', runId: 'r1', applied: [], rejected: [], v: 2, entries: [] };
+  const cases: Record<string, unknown> = {
+    'unknown type': [{ type: 'expire', id: 'proj-alpha', at: '2026-12-03T10:00:00.000Z' }],
+    'touch.touches not an array': [{ type: 'touch', id: 'proj-alpha', touches: 'chat' }],
+    'close.by out of range': [{ type: 'close', id: 'proj-alpha', at: '2026-12-03T10:00:00.000Z', by: 'robot' }],
+    'projects not an array': 'proj-alpha',
+  };
+  for (const [label, projects] of Object.entries(cases)) {
+    assert.equal(tryParseJournalRecord({ ...base, projects }), null, label + ' must make the line unreadable');
+  }
+});
+
+test('v2.5 journal: a hand-written line with projects replays into the project state', () => {
+  const at = '2026-12-03T10:00:00.000Z';
+  fs.writeFileSync(
+    journalFilePath(paths.dataDir),
+    JSON.stringify({
+      ts: at,
+      runId: 'r1',
+      applied: [],
+      rejected: [],
+      v: 2,
+      entries: [],
+      projects: [{ type: 'touch', id: 'proj-alpha', touches: [{ source: 'hand', at, ref: 'logs/heartbeat.jsonl#a' }] }],
+    }) + '\n',
+    'utf8',
+  );
+  const replayed = replayJournal(guard, paths.dataDir);
+  assert.equal(replayed.projects.seq, 1);
+  assert.equal(replayed.projects.projects.length, 1);
+  assert.deepEqual(replayed.projects.projects[0]!.lastBySource, { hand: at });
 });

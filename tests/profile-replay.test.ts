@@ -281,3 +281,44 @@ test('restore before the basepoint baseline rebuilds from shard + live replay', 
   assert.deepEqual(contentsOf(loadProfile(guard, profileFilePath(paths.dataDir))), ['第一条']);
   assert.equal(r.restoredTo, Date.parse(T1));
 });
+
+// ── v2.5: the same replay window also carries PROJECT STATE ─────────────────
+// These belong here because they pin the SHARED container (ReplayResult) and
+// the restore path that this file already owns — the project-specific matrix
+// (sync/repair/fold baseline) lives in profile-projects-replay.test.ts.
+
+test('replayJournal always reports a project state; old journals replay as the empty one', () => {
+  const paths = workspace();
+  writeThreeRecords(paths.dataDir);
+
+  const replayed = replayJournal(guard, paths.dataDir);
+  assert.deepEqual(replayed.projects, { version: 1, seq: 0, projects: [] });
+  // the field is mandatory, never undefined: callers must not have to branch
+  assert.equal('projects' in replayed, true);
+  // and its presence changes nothing about the profile half
+  assert.deepEqual(contentsOf(replayed.doc), ['第一条', '第三条', '第二条']);
+});
+
+test('restoreAt rewinds project state with the view and reports both halves', () => {
+  const paths = workspace();
+  const later = '2026-01-11T10:00:00.000Z';
+  const touchLine = (ts: string, events: unknown[]): string =>
+    JSON.stringify({ ts, runId: 'run-' + ts, applied: [], rejected: [], v: 2, entries: [], projects: events });
+  writeJournal(paths.dataDir, [
+    touchLine(T1, [{ type: 'touch', id: 'proj-alpha', touches: [{ source: 'chat', at: T1, ref: 'logs/heartbeat.jsonl#chat-test' }] }]),
+    touchLine(later, [{ type: 'close', id: 'proj-alpha', at: later, by: 'panel' }]),
+  ]);
+  saveJson(guard, profileFilePath(paths.dataDir), replayJournal(guard, paths.dataDir).doc);
+
+  // no projection on disk yet (nothing has synced one): the restore creates it
+  // from the as-of replay and there is nothing to back up.
+  const r = restoreAt(guard, paths.dataDir, new Date(Date.parse(T1) + 30_000).toISOString());
+  assert.equal(r.wrote, true);
+  assert.equal(r.projectsWrote, true);
+  assert.equal(r.projectsBackupPath, '', 'nothing on disk means nothing to preserve');
+
+  // the as-of projection holds the project and is NOT closed yet
+  const asOf = replayJournal(guard, paths.dataDir, { untilTs: Date.parse(T1) + 30_000 });
+  assert.equal(asOf.projects.seq, 1);
+  assert.equal(asOf.projects.projects[0]!.closedAt, null);
+});

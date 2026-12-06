@@ -5,10 +5,13 @@
 // contract around it, all through the literal file name — no import of that
 // module, because it may not exist in every work tree:
 //
-//   1. a fold carries the state as a `projects` baseline (canonical + dated
-//      archive, same payload);
-//   2. no state file → the snapshot has no `projects` key at all (old shape);
-//   3. a broken state file never fails a fold (projectsBaseline=false);
+//   1. a fold carries the REPLAYED project state as a `projects` baseline
+//      (canonical + dated archive, same payload) — never the on-disk
+//      projection, which may be stale or mid-restore;
+//   2. no project memory → the snapshot has no `projects` key at all (old shape);
+//   3. whatever is on disk (good, corrupt, damaged container, non-object JSON)
+//      is not read by the fold, so it can neither fail a fold nor become a
+//      baseline;
 //   4. the migration container packs it (isMigratablePath);
 //   5. a burn shreds it;
 //   6. a wipe deletes it;
@@ -30,8 +33,11 @@ import { MIGRATE_FILES, collectMigrationEntries, isMigratablePath } from '../src
 
 const PROJECTS_STATE_FILE = 'projects-state.json';
 
-/** The baseline shape: what projects.ts persists (version + cursor + rows). */
-const sampleProjectsState = () => ({
+/** A plausible-looking projects-state.json. For the storage tests (PJ-4/5/6)
+ *  it is just "a state file"; for PJ-1 it is a DECOY: it does NOT match the
+ *  journal, so a fold that read the file instead of the replay would carry its
+ *  title and cursor into the snapshot and turn PJ-1 red. */
+const decoyProjectsState = () => ({
   version: 1,
   seq: 7,
   updatedAt: '2026-12-06T08:00:00.000Z',
@@ -39,6 +45,9 @@ const sampleProjectsState = () => ({
     { id: 'proj-alpha', title: '批次4 存储四件套', status: 'active', renewedAt: '2026-12-06T07:55:00.000Z' },
   ],
 });
+
+/** Storage-side fixture (same payload): PJ-4/5/6 only need a valid state file. */
+const sampleProjectsState = decoyProjectsState;
 
 let sandbox = '';
 let guard: ReturnType<typeof createPathGuard>;
@@ -71,14 +80,25 @@ const seedJournal = (): void => {
   persistWithJournal(guard, workspace().dataDir, emptyProfile(), addOp('喜欢天文摄影'));
 };
 
+/** Seed a journal whose ONE record also carries a project touch — the real
+ *  event the fold's baseline must come from. */
+const TOUCH_AT = '2026-12-06T07:55:00.000Z';
+const seedProjectsJournal = (): void => {
+  persistWithJournal(guard, workspace().dataDir, emptyProfile(), {
+    ...addOp('喜欢天文摄影'),
+    projects: [{ type: 'touch', id: 'proj-alpha', touches: [{ source: 'chat', at: TOUCH_AT, ref: 'ev-1' }] }],
+  });
+};
+
 /** Every dated archive written by the fold (there is exactly one per fold). */
 const archiveFiles = (): string[] =>
   fs.readdirSync(workspace().dataDir).filter((f) => /^profile_snapshot\.\d+\.json$/.test(f));
 
 test('PJ-1: a fold carries the project state baseline in the canonical file AND the dated archive', () => {
-  seedJournal();
-  const state = sampleProjectsState();
-  writeProjectsState(state);
+  seedProjectsJournal();
+  // Deliberately WRONG projection on disk, planted AFTER the journal record:
+  // seq 7 and a title the journal never saw. The fold must ignore it.
+  writeProjectsState(decoyProjectsState());
 
   const report = snapshotProfile(guard, workspace().dataDir);
   assert.equal(report.ok, true);
@@ -86,13 +106,24 @@ test('PJ-1: a fold carries the project state baseline in the canonical file AND 
 
   // canonical snapshot
   const canonical = JSON.parse(JSON.stringify(readSnapshotFile(guard, snapshotFilePath(workspace().dataDir))));
-  assert.deepEqual(canonical.projects, state, 'canonical snapshot must carry the raw project state');
+  const baseline = canonical.projects as {
+    seq: number;
+    projects: { id: string; lastBySource: Record<string, string> }[];
+  };
+  // the baseline is the REPLAY: one project, touched by chat at the journal's ts
+  assert.deepEqual(baseline.projects.map((p) => p.id), ['proj-alpha']);
+  assert.equal(baseline.projects[0]!.lastBySource.chat, TOUCH_AT);
+  // and it is NOT the decoy: neither its marker title nor its cursor survives
+  assert.equal(JSON.stringify(canonical.projects).includes('批次4 存储四件套'), false, 'the decoy projection must never become a baseline');
+  assert.notEqual(baseline.seq, 7, 'the decoy cursor must never become a baseline');
+  // seq is a cursor, not a contract: one replayed record means at least one step
+  assert.equal(typeof baseline.seq, 'number');
+  assert.ok(baseline.seq >= 1);
 
   // dated archive: same payload object, so the two files cannot disagree
   const archives = archiveFiles();
   assert.equal(archives.length, 1);
   const archived = JSON.parse(JSON.stringify(readSnapshotFile(guard, path.join(workspace().dataDir, archives[0]!))));
-  assert.deepEqual(archived.projects, state);
   assert.deepEqual(archived.projects, canonical.projects);
   // the profile half is unchanged by the new field
   assert.equal(canonical.baselineTs, archived.baselineTs);
@@ -112,6 +143,9 @@ test('PJ-2: with no state file the snapshot keeps the old shape (no projects key
 });
 
 test('PJ-3: a corrupt state file never fails the fold', () => {
+  // What this now guards is narrower and stronger than before: the fold does not
+  // READ the projection at all, so a corrupt file can neither fail a fold nor
+  // leak into a baseline. (Defensive try/catch coverage moved to w2's sync.)
   seedJournal();
   // plaintext garbage — not a KHBV2 container, not JSON
   fs.writeFileSync(projectsStatePath(), 'garbage{not json', 'utf8');
@@ -125,12 +159,11 @@ test('PJ-3: a corrupt state file never fails the fold', () => {
 });
 
 test('PJ-3b: a DAMAGED CONTAINER (a valid KHBV2 header, broken body) never fails the fold', () => {
+  // Regression sentinel for "the fold reads nothing from disk": a container
+  // that DECRYPTS to garbage used to be the throw path a try/catch had to
+  // swallow. Now nothing reads it — the fold must be bit-identical to PJ-2.
+  // Keep 5 magic bytes so containerKind() classifies it as v2, not plaintext.
   seedJournal();
-  // This is the case the defensive try/catch exists for: loadJson only returns
-  // null for its OWN parse/read paths, but a container that decrypts to garbage
-  // (or is truncated) throws — and a fold must survive it, unlike a plain
-  // 'garbage' file, which loadJson already swallows. Keep 5 magic bytes so
-  // containerKind() classifies it as v2 instead of plaintext.
   const header = Buffer.from('KHBV2', 'ascii');
   fs.writeFileSync(projectsStatePath(), Buffer.concat([header, Buffer.from('\u0001', 'ascii'), Buffer.alloc(64, 7)]));
 
@@ -142,6 +175,8 @@ test('PJ-3b: a DAMAGED CONTAINER (a valid KHBV2 header, broken body) never fails
 });
 
 test('PJ-3c: a JSON value that is not an object counts as "no baseline"', () => {
+  // Same rule as PJ-3: the shape of whatever sits in the file is irrelevant,
+  // because the baseline comes from the journal replay.
   seedJournal();
   writeProjectsState([1, 2, 3]); // valid encrypted JSON, wrong shape
   const report = snapshotProfile(guard, workspace().dataDir);

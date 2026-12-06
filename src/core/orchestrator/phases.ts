@@ -25,6 +25,7 @@ import { recordPresence } from '../../rhythm/rhythm.js';
 import { adviseWander, adviseRefillWander, completeWander } from '../../browse/browse.js';
 import { shouldConsolidate, runConsolidation } from '../../profile/consolidate.js';
 import { snapshotIfDue } from '../../profile/snapshot.js';
+import { syncProjectsState } from '../../profile/store.js';
 import { upgradeOneLegacyVaultFile } from '../../vault/vault.js';
 import { collectWeeklyFacts } from '../../weekly/collect.js';
 import {
@@ -65,6 +66,11 @@ export async function maintenancePhase(bc: BeatContext): Promise<void> {
   // Journal snapshot basepoint (v1.8.0): fold the journal once it grows past
   // the threshold, so replay cost stays bounded on long deployments.
   snapshotIfDue(guard, paths.dataDir, paths.logsDir + '/heartbeat.jsonl', 'maintenance-threshold', now);
+  // v2.5: the project projection can fall behind (a lost write) or legitimately
+  // rewind (a restore), and nothing else repairs it. Same beat, right after the
+  // fold: snapshots are the only thing that changes what the journal replays to.
+  // A failed projection write never blocks a beat — the next beat retries.
+  try { syncProjectsState(guard, paths.dataDir); } catch { }
   // ⑥C: every write already emits KHBV2, so only files that never change again
   // (old weekly reports, rotated journal shards) keep the legacy container. One
   // per beat drains them without eating the maintenance window on a back

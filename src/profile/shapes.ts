@@ -21,8 +21,10 @@ import {
   type Partition,
   type ProfileEntry,
   type ProfileOp,
+  type ProjectEvent,
   type Temporal,
 } from './types.js';
+import { PROJECT_SOURCES, type ProjectClosedBy, type ProjectSource } from './projects.js';
 
 export class ShapeError extends Error {
   constructor(message: string) {
@@ -356,6 +358,69 @@ export function materializeEvidence(
 // not freeze the profile — but it IS counted (ReplayResult.badRecords) so a
 // silent data loss is visible in profile verify.
 
+/** Journal-record project events (v2.5): the ONLY reader of the field. The
+ *  replay path used to reach into the raw object itself; that left the
+ *  contract split across two files — the writer's shape, the reader's guess.
+ *  Here it is one parser, in the same place as every other foreign shape.
+ *
+ *  Rules, deliberately narrow (the reviewer's spec):
+ *  - absent / null → NO key, so an old line's parsed object keeps exactly its
+ *    old key set; an EMPTY array is an empty batch and does the same;
+ *  - a PRESENT value that is not an array is corruption → return null;
+ *  - a MALFORMED entry is a bad LINE (return null), not a dropped event:
+ *    dropping one would decouple the seq watermark from the event count;
+ *  - shape and enums only. Timestamp legality belongs to projects.ts — this
+ *    layer answers "can the line be read at all", nothing more.
+ *
+ *  The two returns mean different things: null = "no events on this line",
+ *  the sentinel below = "this line's event array is unreadable". */
+const CLOSED_BY = ['panel', 'rpc', 'chat-tool'] as const;
+
+function isProjectSourceValue(v: unknown): v is ProjectSource {
+  return typeof v === 'string' && (PROJECT_SOURCES as readonly string[]).includes(v);
+}
+
+const BAD_PROJECT_EVENTS = Symbol('bad-project-events');
+
+/** Validated events, null for "no events", or BAD_PROJECT_EVENTS for "this
+ *  line's project field is corrupt and the whole line must be rejected". */
+function parseProjectEvents(value: unknown): ProjectEvent[] | null | typeof BAD_PROJECT_EVENTS {
+  if (value === undefined || value === null) return null; // old line: no events
+  if (!Array.isArray(value)) return BAD_PROJECT_EVENTS;
+  if (value.length === 0) return null;
+  const events: ProjectEvent[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item)) return BAD_PROJECT_EVENTS;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id) return BAD_PROJECT_EVENTS;
+    if (item.type === 'touch') {
+      if (!Array.isArray(item.touches)) return BAD_PROJECT_EVENTS;
+      const touches: { source: ProjectSource; at: string; ref: string }[] = [];
+      for (const t of item.touches) {
+        if (!isPlainObject(t)) return BAD_PROJECT_EVENTS;
+        if (!isProjectSourceValue(t.source)) return BAD_PROJECT_EVENTS;
+        if (typeof t.at !== 'string' || typeof t.ref !== 'string') return BAD_PROJECT_EVENTS;
+        touches.push({ source: t.source, at: t.at, ref: t.ref });
+      }
+      events.push({ type: 'touch', id, touches });
+      continue;
+    }
+    if (item.type === 'close') {
+      if (typeof item.at !== 'string') return BAD_PROJECT_EVENTS;
+      if (typeof item.by !== 'string' || !(CLOSED_BY as readonly string[]).includes(item.by)) return BAD_PROJECT_EVENTS;
+      events.push({ type: 'close', id, at: item.at, by: item.by as ProjectClosedBy });
+      continue;
+    }
+    if (item.type === 'wake') {
+      if (typeof item.at !== 'string') return BAD_PROJECT_EVENTS;
+      events.push({ type: 'wake', id, at: item.at });
+      continue;
+    }
+    return BAD_PROJECT_EVENTS; // unknown type: the line is unreadable, never silently dropped
+  }
+  return events;
+}
+
 export function tryParseJournalRecord(value: unknown): JournalRecord | null {
   try {
     if (!isPlainObject(value)) return null;
@@ -370,6 +435,11 @@ export function tryParseJournalRecord(value: unknown): JournalRecord | null {
       rec.v = JOURNAL_VERSION;
       rec.entries = value.entries.map((e, i) => parseProfileEntry(e, `entries[${i}]`));
     }
+    // v2.5: project events ride the same line. Only a non-empty array attaches
+    // the key, so an old/simple line keeps exactly its old parsed shape.
+    const projects = parseProjectEvents(value.projects);
+    if (projects === BAD_PROJECT_EVENTS) return null;
+    if (projects !== null) rec.projects = projects;
     return rec;
   } catch {
     return null;
