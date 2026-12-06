@@ -21,6 +21,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PathGuard } from '../core/path-guard.js';
+import type { ProjectEvent } from './types.js';
 import { loadJson, saveJson } from '../vault/vault.js';
 
 /** 数据文件名（dataDir 相对）——burn-list / migrate / store 都会引用这个常量，别写成内联字符串。 */
@@ -401,4 +402,83 @@ export function applyWake(project: ProjectState, at: string): ProjectState {
 
 export function findProject(state: ProjectsState, id: string): ProjectState | undefined {
   return state.projects.find((project) => project.id === id);
+}
+
+/**
+ * 纯函数归约：把一批事件应用到 state，返回新 state（不改入参）。
+ *
+ * live 写路径与 journal replay **必须共用这一个函数**，否则两条路会分叉。
+ *  - touch：state 里没有该 id → 新建一条空 ProjectState（lastBySource 只含本次来源，
+ *    lastWanderedAt=null，closedAt=null，closedBy=null，searches=[]）；已结案的 id 忽略该事件。
+ *    时间用事件里代码取好的 at，本函数不碰 now、不判未来时间。
+ *  - close：已结案 → 忽略（幂等）；未结案 → closedAt=at、closedBy=by。id 不存在 → 忽略。
+ *  - wake：未结案 → 忽略（幂等）；已结案 → closedAt=null、closedBy=null。id 不存在 → 忽略。
+ *
+ * seq 不在这里动：它是「已消费的 journal 记录条数」水位，由写入方（persistWithJournal）
+ * 与重放方各自按同一条语义推进。本函数只归约项目内容。
+ */
+export function applyProjectEvents(state: ProjectsState, events: ProjectEvent[]): ProjectsState {
+  if (!Array.isArray(events) || events.length === 0) return state;
+
+  let byId = new Map<string, ProjectState>(state.projects.map((project) => [project.id, project]));
+  let changed = false;
+
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue;
+    const id = typeof (event as { id?: unknown }).id === 'string' ? (event as { id: string }).id.trim() : '';
+    if (!id) continue;
+    const current = byId.get(id);
+
+    switch (event.type) {
+      case 'touch': {
+        if (current && isClosed(current)) break; // 已结案：忽略该事件
+        const touches = Array.isArray(event.touches) ? event.touches : [];
+        const base: ProjectState = current ?? {
+          id,
+          lastBySource: {},
+          lastWanderedAt: null,
+          closedAt: null,
+          closedBy: null,
+          searches: [],
+        };
+        // applyTouch 只取 max、不碰其它字段；来源/时间形状由它自己再筛一遍。
+        const next = applyTouch(
+          base,
+          touches.map((touch) => ({ source: touch.source, at: touch.at })),
+        );
+        if (next !== base || !current) {
+          byId.set(id, next);
+          changed = true;
+        }
+        break;
+      }
+      case 'close': {
+        if (!current) break; // id 不存在：忽略
+        const next = applyClose(current, event.at, event.by);
+        if (next !== current) {
+          byId.set(id, next);
+          changed = true;
+        }
+        break;
+      }
+      case 'wake': {
+        if (!current) break; // id 不存在：忽略
+        const next = applyWake(current, event.at);
+        if (next !== current) {
+          byId.set(id, next);
+          changed = true;
+        }
+        break;
+      }
+      default:
+        break; // 未知事件类型：前向兼容，忽略
+    }
+  }
+
+  if (!changed) return state;
+  return canonicalState({
+    version: PROJECTS_STATE_VERSION,
+    seq: state.seq,
+    projects: [...byId.values()],
+  });
 }

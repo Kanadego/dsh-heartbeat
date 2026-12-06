@@ -20,7 +20,8 @@ import {
   wipeProfile,
 } from '../src/profile/store.js';
 import { emptyProfile, type ProfileOp } from '../src/profile/types.js';
-import { appendAuditLine } from '../src/core/audit-log.js';
+import { loadProjectsState, PROJECTS_STATE_FILE } from '../src/profile/projects.js';
+import { appendAuditLine, readAuditLines } from '../src/core/audit-log.js';
 
 const NOW = Date.parse('2026-09-06T12:00:00.000Z');
 const DAY = 86_400_000;
@@ -421,6 +422,110 @@ test('batch4-s2: a journal append failure still throws and leaves the projection
     { runId: 'journal-fail', applied: r.applied, rejected: r.rejected, entries: r.entries }));
   assert.equal(fs.existsSync(profileFilePath(dataDir)), false,
     'an unreachable journal must not leave a projection behind');
+});
+
+// ── 批次4 · w1：persistWithJournal 承载项目事件并写 projects 投影 ──────────
+//
+// 三态返回（journalAppended / projectionWritten / projectsProjectionWritten）与
+// 「无项目事件就一个字节都不碰 projects-state.json」是 w2 水位比对的前提。
+
+const projectsPath = (dataDir: string): string => path.join(dataDir, PROJECTS_STATE_FILE);
+
+const touchEvent = (id: string, atMs = NOW) => ({
+  type: 'touch' as const,
+  id,
+  touches: [{ source: 'chat' as const, at: new Date(atMs).toISOString(), ref: 'logs/heartbeat.jsonl#touch' }],
+});
+
+test('batch4-w1: a record carrying projects writes the encrypted projection and returns all three flags', () => {
+  const dataDir = workspace().dataDir;
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  const outcome = persistWithJournal(guard, dataDir, doc,
+    { runId: 'proj-ok', applied: r.applied, rejected: r.rejected, entries: r.entries, projects: [touchEvent('pTouch')] });
+  assert.equal(outcome.journalAppended, true);
+  assert.equal(outcome.projectionWritten, true);
+  assert.equal(outcome.projectsProjectionWritten, true);
+
+  assert.equal(fs.existsSync(projectsPath(dataDir)), true, 'projects-state.json 必须落盘');
+  const loaded = loadProjectsState(guard, dataDir);
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.state.seq, 1, '一条带项目事件的记录 → seq 1');
+  assert.equal(loaded.state.projects[0]?.id, 'pTouch');
+  assert.deepEqual(loaded.state.projects[0]?.lastBySource, { chat: new Date(NOW).toISOString() });
+});
+
+test('batch4-w1: verify/rebuild stay happy with a projects-carrying journal line (read path untouched)', () => {
+  const dataDir = workspace().dataDir;
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  persistWithJournal(guard, dataDir, doc,
+    { runId: 'proj-verify', applied: r.applied, rejected: r.rejected, entries: r.entries, projects: [touchEvent('pVerify')] });
+  // w2 才接 replay；本单只要求「多出来的 projects 键不让既有读路径翻车」。
+  assert.equal(verifyProfile(guard, dataDir).ok, true);
+  assert.equal(rebuildProfile(guard, dataDir, {}).ok, true);
+  assert.equal(loadProfile(guard, profileFilePath(dataDir)).partitions.interest!.entries.length, 1);
+});
+
+test('batch4-w1: a record WITHOUT projects never touches projects-state.json (not even seq)', () => {
+  const dataDir = workspace().dataDir;
+  // 先落一条带事件的，把 seq 推到 1 并留下文件字节
+  const first = emptyProfile();
+  const r1 = applyOpsToDoc(guard, dataDir, first, [addOp()], schema, policy, NOW);
+  persistWithJournal(guard, dataDir, first,
+    { runId: 'proj-first', applied: r1.applied, rejected: r1.rejected, entries: r1.entries, projects: [touchEvent('pKeep')] });
+  const bytesBefore = fs.readFileSync(projectsPath(dataDir));
+
+  // 再落一条纯画像记录
+  const doc = loadProfile(guard, profileFilePath(dataDir));
+  const r2 = applyOpsToDoc(guard, dataDir, doc, [addOp({ content: '第二条' })], schema, policy, NOW);
+  const outcome = persistWithJournal(guard, dataDir, doc,
+    { runId: 'proj-plain', applied: r2.applied, rejected: r2.rejected, entries: r2.entries });
+  assert.equal(outcome.journalAppended, true);
+  assert.equal(outcome.projectsProjectionWritten, false);
+  assert.deepEqual(fs.readFileSync(projectsPath(dataDir)), bytesBefore, '字节级不变');
+  assert.equal(loadProjectsState(guard, dataDir).state.seq, 1, '水位不动');
+});
+
+test('batch4-w1: a failed projects projection is swallowed and audited, journal still lands', () => {
+  const dataDir = workspace().dataDir;
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  // 把目标路径建成目录：vault 的 renameSync 必然失败
+  fs.mkdirSync(projectsPath(dataDir), { recursive: true });
+  const outcome = persistWithJournal(guard, dataDir, doc,
+    { runId: 'proj-fail', applied: r.applied, rejected: r.rejected, entries: r.entries, projects: [touchEvent('pFail')] });
+  assert.equal(outcome.journalAppended, true);
+  assert.equal(outcome.projectionWritten, true, 'profile.json 这一侧不受影响');
+  assert.equal(outcome.projectsProjectionWritten, false);
+
+  const auditFile = path.join(dataDir, 'logs', 'heartbeat.jsonl');
+  const lines = readAuditLines<Record<string, unknown>>(auditFile).filter((l) => l.event === 'projects_projection_write_failed');
+  assert.equal(lines.length, 1);
+  assert.deepEqual(Object.keys(lines[0]!).sort(), ['error', 'event', 'journalAppended', 'runId', 'ts']);
+  assert.equal(lines[0]!.journalAppended, true);
+});
+
+test('batch4-w1: an unreadable projects state restarts from empty and audits rebuild_pending', () => {
+  const dataDir = workspace().dataDir;
+  // 明文坏 JSON：loadProjectsState → ok:false（文件在、读不出）
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(projectsPath(dataDir), 'not json at all', 'utf8');
+
+  const doc = emptyProfile();
+  const r = applyOpsToDoc(guard, dataDir, doc, [addOp()], schema, policy, NOW);
+  const outcome = persistWithJournal(guard, dataDir, doc,
+    { runId: 'proj-rebuild', applied: r.applied, rejected: r.rejected, entries: r.entries, projects: [touchEvent('pRebuild')] });
+  assert.equal(outcome.projectsProjectionWritten, true, '从空态重建后照常写回');
+  const loaded = loadProjectsState(guard, dataDir);
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.state.seq, 1, '重建的基线 seq 取 0，再 +1');
+  assert.equal(loaded.state.projects[0]?.id, 'pRebuild');
+
+  const auditFile = path.join(dataDir, 'logs', 'heartbeat.jsonl');
+  const pending = readAuditLines<Record<string, unknown>>(auditFile).filter((l) => l.event === 'projects_state_rebuild_pending');
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]!.runId, 'proj-rebuild');
 });
 
 test('batch4-s2: a healthy write reports both halves and keeps verify/rebuild happy', () => {
