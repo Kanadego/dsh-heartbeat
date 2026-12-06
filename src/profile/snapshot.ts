@@ -131,6 +131,17 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
   // Replay the CURRENT live journal only — prior snapshots + shards are
   // already inside the accumulated view; the live tail is what we fold.
   const replayed = replayJournal(guard, dataDir);
+  // v2.5 rework (R5): a fold while a restore is in effect is NOT allowed. The
+  // persona replays to "now" while the projects view is deliberately as-of, so
+  // folding would freeze two different instants into one restore point — and
+  // worse, folding moves those records into a shard and stamps baselineTs at
+  // the live tail, so the project events between untilTs and now would be
+  // filtered out of every later replay: permanently lost, with verify still
+  // reporting ok. Refuse the fold and say why; the caller (snapshotIfDue) puts
+  // the report in the audit line and the beat carries on. The journal keeps
+  // growing and the fold happens once restore --at now retires the marker.
+  const restored = restoreInEffect(guard, dataDir);
+  if (restored) return { ok: false, reason: 'restore in effect' };
   const lastTs = lastRecordTs(raw) ?? new Date(now).toISOString();
   // Project-state baseline (v2.5.0): folded in alongside the profile doc so a
   // restore point describes the WHOLE memory of that moment, not just the
@@ -139,12 +150,7 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
   // would freeze a stale (or mid-restore) view into a restore point forever.
   // Empty project memory omits the field, so an install that never used
   // projects keeps producing snapshots byte-identical to the old format.
-  // A restore in effect means the WANTED view is the as-of one; folding the
-  // current replay instead would freeze "now" into the restore point and the
-  // heal below would then erase the restore itself. One judge, shared with the
-  // maintenance heal (store.ts), so the two can never disagree.
-  const restored = restoreInEffect(guard, dataDir);
-  const baseline = restored ? restored.projects : replayed.projects;
+  const baseline = replayed.projects;
   const projectsBaseline = baseline.projects.length > 0;
   const snapshot: ProfileSnapshot = {
     version: 1,
@@ -159,14 +165,12 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
   // that intentionally rewound the view). Best effort only: the snapshot is
   // already durable and a derived file must never fail a fold — the maintenance
   // sync revisits it next beat anyway.
-  if (!restored) {
-    try {
-      const disk = loadProjectsState(guard, dataDir);
-      if (!disk.ok || JSON.stringify(disk.state) !== JSON.stringify(baseline)) {
-        saveProjectsState(guard, dataDir, baseline);
-      }
-    } catch { /* the projection is rebuildable; the journal is the authority */ }
-  }
+  try {
+    const disk = loadProjectsState(guard, dataDir);
+    if (!disk.ok || JSON.stringify(disk.state) !== JSON.stringify(baseline)) {
+      saveProjectsState(guard, dataDir, baseline);
+    }
+  } catch { /* the projection is rebuildable; the journal is the authority */ }
 
   // Dated archive copy (v2.4.0): the restore point this fold creates. Named
   // after the baseline in epoch ms so listSnapshots/restore can find it

@@ -187,6 +187,10 @@ function replayText(
   stats: { records: number; truncatedTail: number; badRecords: number; isLive: boolean },
   untilTs: number | undefined,
   projects: ProjectsState,
+  /** v2.5 rework (R6): when set, only records STRICTLY AFTER this instant feed
+   *  project events — the profile doc still replays the whole window. Expresses
+   *  "start from this project state, then add what was written since". */
+  projectsAfterTs?: number,
 ): ProjectsState {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
@@ -238,8 +242,13 @@ function replayText(
     }
     // Project events ride the SAME filtering (baseline skip + untilTs bound
     // above): a record outside the window contributes neither profile nor
-    // project state, and a restore must roll both back together.
-    projects = applyCarriedProjects(projects, rec.projects, stats);
+    // project state, and a restore must roll both back together. The one extra
+    // bound: a caller that supplied its own project basepoint also supplied the
+    // instant it describes, and records at or before it are already inside it.
+    const carriedByBase = projectsAfterTs !== undefined && rec.ts
+      ? Date.parse(String(rec.ts)) <= projectsAfterTs
+      : false;
+    if (!carriedByBase) projects = applyCarriedProjects(projects, rec.projects, stats);
   }
   return projects;
 }
@@ -277,6 +286,13 @@ export interface ReplayOptions {
   /** Upper time bound (epoch ms): only records with `ts <= untilTs` are
    *  applied. Omit for the historical full replay — the result is unchanged. */
   untilTs?: number;
+  /** v2.5 rework (R6): replay PROJECT state from this basepoint instead of the
+   *  snapshot's — `projects` is taken as-is and only records strictly after
+   *  `after` contribute events. The doc half is untouched (it still replays
+   *  the whole window), which is exactly what a restore-in-effect needs: an
+   *  as-of project view plus everything written since. Omit for the ordinary
+   *  replay — the result is unchanged. */
+  projects?: { state: ProjectsState; after: number };
 }
 
 /** Latest snapshot whose baseline is at or before `untilTs` (content-validated,
@@ -304,16 +320,17 @@ export function replayJournal(guard: PathGuard, dataDir: string, opts: ReplayOpt
   // snapshot's own baseline (seq preserved), then every record the filters let
   // through contributes its events. Archive-shard bad records count too (a bad
   // batch is a bad batch whether or not it was folded yet).
-  let projects = projectsBasepoint(snap);
+  let projects = opts.projects ? opts.projects.state : projectsBasepoint(snap);
+  const projectsAfterTs = opts.projects?.after;
   for (const file of listArchiveFiles(guard, dataDir)) {
     try {
       // shard record counts are not reported (the snapshot already folded
       // them); only the live journal's torn tail is meaningful.
-      projects = replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false }, untilTs, projects);
+      projects = replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false }, untilTs, projects, projectsAfterTs);
     } catch { /* unreadable shard: skip */ }
   }
   stats.isLive = true;
-  projects = replayText(doc, readText(guard, journalFilePath(dataDir), ''), baselineTs, stats, untilTs, projects);
+  projects = replayText(doc, readText(guard, journalFilePath(dataDir), ''), baselineTs, stats, untilTs, projects, projectsAfterTs);
   return { doc, truncatedTail: stats.truncatedTail, records: stats.records, badRecords: stats.badRecords, projects };
 }
 
@@ -1116,6 +1133,10 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
     if (toNow) {
       fs.rmSync(guard.assert(path.join(dataDir, RESTORE_MARKER_FILE)), { force: true });
     } else {
+      // `at` is the WALL-CLOCK instant this restore ran, and it is what splits
+      // the journal into "undone by this restore" (untilTs..at) and "written
+      // afterwards" (after at). Journal ts values are write times, so that
+      // split is exact — see restoreInEffect.
       saveJson(guard, path.join(dataDir, RESTORE_MARKER_FILE), {
         untilTs: tMs,
         at: new Date().toISOString(),
@@ -1160,46 +1181,105 @@ export interface ProjectsSyncReport {
 
 export const RESTORE_MARKER_FILE = 'profile.restore-marker.json';
 
-/** The as-of instant a restore left in effect, or null. Never throws. */
-export function readRestoreMarker(guard: PathGuard, dataDir: string): { untilTs: number } | null {
+/** The as-of instant a restore left in effect, or null. Never throws.
+ *
+ *  `at` is when the restore RAN, and it is what separates "the history this
+ *  restore undid" from "work done since": journal timestamps are write times,
+ *  so a record newer than `at` was written after the restore and belongs on
+ *  top of the as-of view, while a record between untilTs and at was undone on
+ *  purpose. Absent/unusable -> callers fall back to untilTs. */
+export function readRestoreMarker(guard: PathGuard, dataDir: string): { untilTs: number; at?: number } | null {
   try {
-    const raw = loadJson<{ untilTs?: unknown }>(guard, path.join(dataDir, RESTORE_MARKER_FILE));
+    const raw = loadJson<{ untilTs?: unknown; at?: unknown }>(guard, path.join(dataDir, RESTORE_MARKER_FILE));
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const untilTs = Number((raw as { untilTs?: unknown }).untilTs);
     if (!Number.isFinite(untilTs)) return null;
+    const stated = typeof (raw as { at?: unknown }).at === 'string' ? Date.parse((raw as { at: string }).at) : Number.NaN;
+    // Legacy/hand-written marker without a usable `at`: the file's own mtime
+    // is when the restore wrote it, i.e. the same instant, one stat away.
+    if (Number.isFinite(stated)) return { untilTs, at: stated };
+    try {
+      const mtime = fs.statSync(guard.assert(path.join(dataDir, RESTORE_MARKER_FILE))).mtimeMs;
+      if (Number.isFinite(mtime)) return { untilTs, at: mtime };
+    } catch { /* no stat: the caller falls back to untilTs */ }
     return { untilTs };
   } catch {
     return null;
   }
 }
 
-/** The ONE judge of "is the projection on disk a restore view, rather than a
- *  stale file?". Both heal paths call it, so the beat and the fold can never
- *  disagree: `restoreInEffect` reads the marker and confirms the disk really
- *  equals the as-of replay (an expired or hand-edited marker fails the check
- *  and the caller goes back to ordinary healing).
+/** The project state a restore in effect WANTS: the as-of view, plus every
+ *  project event written after it. That is a window, not a global compare —
+ *  a user who keeps working after a restore keeps their new project events,
+ *  and the events the restore deliberately undid stay undone (comparing
+ *  against the FULL replay would let one new touch re-arm marker invalidation
+ *  and resurrect the undone close on the next beat).
  *
- *  Returns null when there is no restore view to protect. */
+ *  Returns null when no restore is in effect. Never throws. */
 export function restoreInEffect(
   guard: PathGuard,
   dataDir: string,
 ): { projects: ProjectsState; untilTs: number } | null {
   const marker = readRestoreMarker(guard, dataDir);
   if (marker === null) return null;
-  let asOf: ProjectsState;
+  const after = marker.at ?? marker.untilTs;
   try {
-    asOf = replayJournal(guard, dataDir, { untilTs: marker.untilTs }).projects;
+    const asOf = replayJournal(guard, dataDir, { untilTs: marker.untilTs }).projects;
+    const expected = replayJournal(guard, dataDir, {
+      projects: { state: asOf, after },
+    }).projects;
+    return { projects: expected, untilTs: marker.untilTs };
   } catch {
     return null;
   }
-  if (projectsDivergence(asOf, loadProjectsState(guard, dataDir)) !== null) return null;
-  return { projects: asOf, untilTs: marker.untilTs };
 }
 
 /** Does any journal text mention a project event array? The live journal is a
  *  single decrypt; a plaintext record always names the key literally, so this
  *  is a cheap pre-filter, not a parser. */
 const PROJECTS_KEY_RE = /"projects"\s*:\s*\[/;
+
+/** Compare the disk projection against a KNOWN-GOOD expected state and heal it
+ *  if it differs. "Which instant is good" is the caller's decision — the beat
+ *  passes the full replay, a restore-in-effect passes its as-of window — and
+ *  this is the only place the comparison + write rule lives.
+ *
+ *  `restoreReason` is set when the expected state came from a restore: in that
+ *  case an already-matching file reports 'none' (the restore is in effect and
+ *  nothing needs doing) instead of 'unchanged'. */
+function reconcileAgainst(
+  guard: PathGuard,
+  dataDir: string,
+  disk: ReturnType<typeof loadProjectsState>,
+  expected: ProjectsState,
+  restoreReason: string | undefined,
+  audit: (entry: Record<string, unknown>) => void,
+): ProjectsSyncReport {
+  const seqReplay = expected.seq;
+  const seqDisk = disk.exists && disk.ok ? disk.state.seq : undefined;
+  const watermarks = seqDisk === undefined ? { seqReplay } : { seqDisk, seqReplay };
+  if (projectsDivergence(expected, disk) === null) {
+    const action = restoreReason ? 'none' : 'unchanged';
+    audit({
+      event: 'projects_state_reconciled',
+      ...watermarks,
+      action,
+      ...(restoreReason ? { reason: restoreReason } : {}),
+    });
+    return restoreReason ? { action, seqReplay, reason: restoreReason } : { action, ...watermarks };
+  }
+  const action: 'rebuilt' | 'rewritten' = !disk.exists || !disk.ok ? 'rebuilt' : 'rewritten';
+  // The projection is now known to be missing/broken/stale, so the write is
+  // unconditional — hasProjectState's 'nothing to say' rule must not veto a
+  // heal that was explicitly requested by a file being there.
+  const written = rewriteProjectProjection(guard, dataDir, expected, { ...disk, exists: true });
+  if (!written.wrote) {
+    audit({ event: 'projects_state_reconciled', action: 'failed', ...watermarks, reason: 'write failed' });
+    return { action: 'failed', ...watermarks, reason: 'write failed' };
+  }
+  audit({ event: 'projects_state_reconciled', action, ...watermarks });
+  return { action, ...watermarks };
+}
 
 /** Reconcile the on-disk project projection with the journal.
  *
@@ -1240,42 +1320,19 @@ export function syncProjectsState(
         audit({ event: 'projects_state_reconciled', action: 'none' });
         return { action: 'none' };
       }
-      // A restore leaves the projection deliberately behind the journal. While
-      // the marker still describes what is on disk, "behind" is the POINT, not
-      // damage — leave it alone. Anything else (no marker, an expired one, a
-      // marker that no longer matches the file) falls through to ordinary heal.
+      // A restore leaves the projection deliberately behind the journal, so
+      // "behind" here is the POINT, not damage. What the projection SHOULD say
+      // is the as-of view plus everything written after it (restoreInEffect),
+      // never the full replay — the events the restore undid must stay undone
+      // while new work keeps landing. force skips this entirely.
       const restored = restoreInEffect(guard, dataDir);
       if (restored) {
-        audit({
-          event: 'projects_state_reconciled',
-          action: 'none',
-          seqDisk: disk.exists && disk.ok ? disk.state.seq : undefined,
-          seqReplay: restored.projects.seq,
-          reason: 'restore in effect',
-        });
-        return { action: 'none', seqReplay: restored.projects.seq, reason: 'restore in effect' };
+        return reconcileAgainst(guard, dataDir, disk, restored.projects, 'restore in effect', audit);
       }
     }
 
     const replayed = replayJournal(guard, dataDir);
-    const seqReplay = replayed.projects.seq;
-    const seqDisk = disk.exists && disk.ok ? disk.state.seq : undefined;
-    const watermarks = seqDisk === undefined ? { seqReplay } : { seqDisk, seqReplay };
-    if (projectsDivergence(replayed.projects, disk) === null) {
-      audit({ event: 'projects_state_reconciled', action: 'unchanged', ...watermarks });
-      return { action: 'unchanged', ...watermarks };
-    }
-    const action: 'rebuilt' | 'rewritten' = !disk.exists || !disk.ok ? 'rebuilt' : 'rewritten';
-    // The projection is now known to be missing/broken/stale, so the write is
-    // unconditional — hasProjectState's 'nothing to say' rule must not veto a
-    // heal that was explicitly requested by a file being there.
-    const written = rewriteProjectProjection(guard, dataDir, replayed.projects, { ...disk, exists: true });
-    if (!written.wrote) {
-      audit({ event: 'projects_state_reconciled', action: 'failed', ...watermarks, reason: 'write failed' });
-      return { action: 'failed', ...watermarks, reason: 'write failed' };
-    }
-    audit({ event: 'projects_state_reconciled', action, ...watermarks });
-    return { action, ...watermarks };
+    return reconcileAgainst(guard, dataDir, disk, replayed.projects, undefined, audit);
   } catch (e) {
     const reason = String(e).slice(0, 160);
     audit({ event: 'projects_state_reconciled', action: 'failed', reason });

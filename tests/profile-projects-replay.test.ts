@@ -34,6 +34,7 @@ import {
   rebuildProfile,
   replayJournal,
   restoreAt,
+  listSnapshots,
   snapshotFilePath,
   syncProjectsState,
   verifyProfile,
@@ -409,6 +410,18 @@ const restoredScenario = (): { asOf: ProjectsState; target: string } => {
   return { asOf: expectedState([[touch('proj-alpha', T1)]]), target };
 };
 
+/** A journal timestamp strictly after both instants the restore marker names —
+ *  what a real write following a restore would carry. Spinning instead of
+ *  faking a future ts keeps the case honest: the window is decided by real
+ *  clock order, which is exactly what the code compares. */
+const waitPastMarker = (): string => {
+  const marker = readRestoreMarker(guard, workspace().dataDir);
+  assert.ok(marker, 'the scenario must leave a marker');
+  const bound = Math.max(marker.untilTs, marker.at ?? marker.untilTs);
+  while (Date.now() <= bound) { /* spin a millisecond or two */ }
+  return new Date(Date.now()).toISOString();
+};
+
 test('a restore in effect makes the ordinary heal say none instead of undoing it (R1)', () => {
   const { asOf } = restoredScenario();
   assert.deepEqual(loadProjectsState(guard, workspace().dataDir).state, asOf, 'restore wrote the as-of view');
@@ -435,15 +448,31 @@ test('a restore in effect makes the ordinary heal say none instead of undoing it
   assert.equal(lines[lines.length - 1]!.reason, 'restore in effect');
 });
 
-test('a fold while a restore is in effect keeps the as-of view and does not heal over it (R2)', () => {
+test('a fold is refused while a restore is in effect, and succeeds once it retires (R2/R5)', () => {
   const { asOf } = restoredScenario();
-  snapshotProfile(guard, workspace().dataDir);
+  const journalBefore = fs.readFileSync(journalFilePath(workspace().dataDir), 'utf8');
+  const snapshotsBefore = listSnapshots(guard, workspace().dataDir).map((s) => s.path).sort();
 
-  assert.deepEqual(loadProjectsState(guard, workspace().dataDir).state, asOf, 'the fold must not heal the restore away');
-  const snap = JSON.parse(JSON.stringify(readSnapshotFile(guard, snapshotFilePath(workspace().dataDir))));
-  assert.deepEqual(snap.projects.projects.map((p: { id: string }) => p.id), ['proj-alpha']);
-  assert.equal(snap.projects.seq, 1, 'the fold baseline is the AS-OF replay, not "now"');
-  assert.equal(snap.projects.projects[0].closedAt, null);
+  const refused = snapshotProfile(guard, workspace().dataDir);
+  assert.equal(refused.ok, false);
+  assert.equal((refused as { reason?: string }).reason, 'restore in effect');
+  // nothing was written and nothing was folded away: the fold that would have
+  // moved these records into a shard (and stamped baselineTs past them, so the
+  // project events could never be replayed again) must not happen
+  assert.equal(fs.readFileSync(journalFilePath(workspace().dataDir), 'utf8'), journalBefore, 'the live journal must be untouched');
+  assert.deepEqual(listSnapshots(guard, workspace().dataDir).map((s) => s.path).sort(), snapshotsBefore, 'no snapshot may be added');
+  assert.deepEqual(loadProjectsState(guard, workspace().dataDir).state, asOf);
+
+  // retire the restore, then the fold is ordinary again — and the close the
+  // project events carry survives it
+  const newest = Date.parse(new Date(Date.parse(T1) + 10 * DAY).toISOString());
+  restoreAt(guard, workspace().dataDir, new Date(newest).toISOString());
+  const folded = snapshotProfile(guard, workspace().dataDir);
+  assert.equal(folded.ok, true);
+  const snap = readSnapshotFile(guard, snapshotFilePath(workspace().dataDir))!;
+  const snapProjects = snap.projects as ProjectsState;
+  assert.equal(snapProjects.projects[0]!.closedAt !== null, true, 'the close is still there after a legal fold');
+  assert.equal(snapProjects.seq, 2);
 });
 
 test('the marker protects the restore only: genuine lag is still healed (R3c)', () => {
@@ -526,4 +555,48 @@ test('a whole maintenance beat leaves the restored view alone (R3b)', async () =
   assert.equal(replayJournal(guard, workspace().dataDir).doc.partitions.interest!.entries.length, 2);
   const { loadProfile } = await import('../src/profile/store.js');
   assert.equal(loadProfile(guard, profileFilePath(workspace().dataDir)).partitions.interest!.entries.length, 1);
+});
+
+test('work done after a restore lands on top of the as-of view, and the undone close stays undone (R6a)', () => {
+  const { asOf } = restoredScenario();
+  // a project write AFTER the restore: its journal ts is a WRITE time, later
+  // than the restore instants, so it belongs on top of the as-of view
+  const afterTs = waitPastMarker();
+  fs.appendFileSync(journalFilePath(workspace().dataDir), record(afterTs, [], [touch('proj-beta', afterTs)]) + '\n', 'utf8');
+
+  const synced = syncProjectsState(guard, workspace().dataDir);
+  assert.equal(synced.action, 'rewritten', 'the new event must be folded onto the restored view');
+
+  const disk = loadProjectsState(guard, workspace().dataDir).state;
+  const alpha = disk.projects.find((p) => p.id === 'proj-alpha');
+  const beta = disk.projects.find((p) => p.id === 'proj-beta');
+  assert.ok(beta, 'the post-restore touch must be on disk');
+  assert.ok(alpha);
+  assert.equal(alpha!.closedAt, null, 'the close the restore undid must NOT come back');
+  assert.equal(disk.seq, asOf.seq + 1);
+
+  // ...and now that the file carries the post-restore work, the restore is
+  // still in effect: a second beat has nothing left to do
+  const again = syncProjectsState(guard, workspace().dataDir);
+  assert.equal(again.action, 'none');
+  assert.equal(again.reason, 'restore in effect');
+  assert.deepEqual(loadProjectsState(guard, workspace().dataDir).state, disk);
+});
+
+test('restore --at now after post-restore work puts both halves back on the full replay (R6b)', () => {
+  restoredScenario();
+  const afterTs = waitPastMarker();
+  fs.appendFileSync(journalFilePath(workspace().dataDir), record(afterTs, [], [touch('proj-beta', afterTs)]) + '\n', 'utf8');
+  syncProjectsState(guard, workspace().dataDir);
+
+  restoreAt(guard, workspace().dataDir, new Date(Date.parse(afterTs)).toISOString());
+  assert.equal(readRestoreMarker(guard, workspace().dataDir), null);
+
+  assert.deepEqual(
+    loadProjectsState(guard, workspace().dataDir).state,
+    replayJournal(guard, workspace().dataDir).projects,
+    'the projection is the full replay again',
+  );
+  const synced = syncProjectsState(guard, workspace().dataDir);
+  assert.equal(synced.action, 'unchanged');
 });
