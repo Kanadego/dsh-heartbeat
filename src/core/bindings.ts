@@ -14,6 +14,10 @@ export interface SessionBinding {
   /** Observe this session's new user messages into the profile inbox. */
   observe: boolean;
   addedAt: string;
+  /** v2.5 auto-focus: created by the "follow the session I am talking in"
+   *  mechanism, not by a user click. Only one such binding exists at a time;
+   *  it is released when the focus moves. A manual edit clears the flag. */
+  auto?: boolean;
 }
 
 export interface BindingsFile {
@@ -49,6 +53,8 @@ export function addBinding(
   const data = loadBindings(guard, settingsDir);
   const existing = data.bindings.find((b) => b.sessionId === sessionId);
   if (existing) {
+    // A manual edit takes ownership: the auto-focus must not release it later.
+    delete existing.auto;
     existing.deliver = opts.deliver ?? existing.deliver;
     existing.observe = opts.observe ?? existing.observe;
     saveBindings(guard, settingsDir, data);
@@ -80,4 +86,71 @@ export function deliverTargets(data: BindingsFile): SessionBinding[] {
 
 export function observeTargets(data: BindingsFile): SessionBinding[] {
   return data.bindings.filter((b) => b.observe);
+}
+
+// ── v2.5 auto-focus: the observed session follows the one being talked in ──
+//
+// The complaint this answers: every new session needed a manual click before
+// the profile could see it. Auto-focus keeps exactly ONE auto binding on the
+// session the user is currently writing in and releases the previous one, so
+// the binding table mirrors the user's focus instead of accumulating.
+//
+// Manual bindings are sacred: `auto` is only set by this module, and any
+// user-side write (RPC/CLI addBinding) clears it, so a click always takes
+// ownership of that session. A released auto entry that still carries
+// `deliver: true` is kept (delivery is a separate decision the user turned on)
+// and only loses its observe half.
+
+export interface FocusBindingResult {
+  sessionId: string;
+  /** true when this session now observes user messages. */
+  bound: boolean;
+  /** Sessions whose auto binding this move released (audit/debug aid). */
+  released: string[];
+}
+
+export function setFocusBinding(
+  guard: PathGuard,
+  settingsDir: string,
+  sessionId: string,
+  now: Date = new Date(),
+): FocusBindingResult {
+  const data = loadBindings(guard, settingsDir);
+  const released: string[] = [];
+  let changed = false;
+  for (const b of [...data.bindings]) {
+    if (b.sessionId === sessionId || b.auto !== true) continue;
+    released.push(b.sessionId);
+    changed = true;
+    if (b.deliver) {
+      // Keep the user's delivery choice; drop only the auto half.
+      b.observe = false;
+      delete b.auto;
+    } else {
+      data.bindings = data.bindings.filter((x) => x !== b);
+    }
+  }
+  const existing = data.bindings.find((b) => b.sessionId === sessionId);
+  let bound = false;
+  if (existing) {
+    // A manual binding is an explicit configuration; leave it alone unless it
+    // is a stale auto entry that lost its observe flag.
+    if (existing.auto === true && !existing.observe) {
+      existing.observe = true;
+      changed = true;
+    }
+    bound = existing.observe;
+  } else {
+    data.bindings.push({
+      sessionId,
+      deliver: false,
+      observe: true,
+      addedAt: now.toISOString(),
+      auto: true,
+    });
+    bound = true;
+    changed = true;
+  }
+  if (changed) saveBindings(guard, settingsDir, data);
+  return { sessionId, bound, released };
 }

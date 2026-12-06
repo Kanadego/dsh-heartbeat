@@ -27,7 +27,7 @@ import {
   sendWeeklyReadyHint,
   surfaceSeed,
   weeklyDue
-} from "./chunk-MHRAPKES.js";
+} from "./chunk-MFUBCXJW.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
@@ -35,7 +35,7 @@ import {
 } from "./chunk-5CVAW5AS.js";
 import {
   loadBindings
-} from "./chunk-77UYDI2A.js";
+} from "./chunk-ZY7CB4LE.js";
 import {
   resolveFocusUntil
 } from "./chunk-4OQXAHU5.js";
@@ -54,7 +54,7 @@ import {
   pruneAuditFile,
   readAuditLines,
   snapshotIfDue
-} from "./chunk-CRRN6UD3.js";
+} from "./chunk-2VRDKVCG.js";
 import {
   PARTITIONS,
   applyOpsToDoc,
@@ -3302,7 +3302,7 @@ function silentAuditLine(verdict, reportedSpoken, turnEndKind, noOutputFault = f
 async function autoRemoveBinding(deps, sessionId, reason) {
   const auditFile = deps.paths.logsDir + "/heartbeat.jsonl";
   try {
-    const { removeBinding } = await import("./bindings-LTSGGNIH.js");
+    const { removeBinding } = await import("./bindings-QU67UXJH.js");
     if (removeBinding(deps.guard, deps.paths.settingsDir, sessionId)) {
       clearBrokenStrikes(deps.guard, deps.paths.settingsDir, sessionId);
       appendAuditLine(auditFile, { event: "binding_auto_removed", sessionId, reason });
@@ -3328,7 +3328,7 @@ async function observeBoundSessions(bc) {
   throwIfAborted(bc.signal, "observe");
   const { deps, now } = bc;
   const { guard, paths } = deps;
-  const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-LTSGGNIH.js");
+  const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-QU67UXJH.js");
   const { inboxAppend, inboxFilePath: inboxFilePath2 } = await import("./inbox-7GGEMBUD.js");
   const data = loadBindings2(guard, paths.settingsDir);
   const targets = observeTargets(data);
@@ -3622,7 +3622,7 @@ async function deliverPackage(bc, materials, opts) {
   const { deps, now } = bc;
   const { guard, paths, policy } = deps;
   const homeId = bc.agent?.session?.id ?? null;
-  const { loadBindings: loadBindings2, deliverTargets } = await import("./bindings-LTSGGNIH.js");
+  const { loadBindings: loadBindings2, deliverTargets } = await import("./bindings-QU67UXJH.js");
   const data = loadBindings2(guard, paths.settingsDir);
   const auditFile = paths.logsDir + "/heartbeat.jsonl";
   const seenTargets = /* @__PURE__ */ new Set();
@@ -4067,7 +4067,7 @@ async function tokenSaverActive(deps, signal) {
 }
 async function userActiveInBoundSessions(deps) {
   try {
-    const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-LTSGGNIH.js");
+    const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-QU67UXJH.js");
     const targets = observeTargets(loadBindings2(deps.guard, deps.paths.settingsDir));
     if (targets.length === 0) return false;
     const cursors = loadCursors(path13.join(deps.paths.dataDir, "cursors.json")).sessions;
@@ -4342,6 +4342,7 @@ function startOrchestrator(deps) {
 
 export {
   parseArchivedSessionIds,
+  loadArchivedSessionIds,
   isArchivedSession,
   isSubagentSession,
   checkDeliverySession,
@@ -4411,4 +4412,4 @@ export {
   jitteredIntervalMs,
   startOrchestrator
 };
-//# sourceMappingURL=chunk-RPWQZYNW.js.map
+//# sourceMappingURL=chunk-VL6GF7C3.js.map

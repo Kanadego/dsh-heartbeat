@@ -139,6 +139,12 @@ function assertPolicy(input) {
   if (!isPlainObject(ob)) fail("observe missing");
   if (typeof ob.maxChars !== "number" || ob.maxChars < 20 || ob.maxChars > 2e3) fail("observe.maxChars must be in [20, 2000]");
   if (typeof ob.perBeat !== "number" || ob.perBeat < 1 || ob.perBeat > 100) fail("observe.perBeat must be in [1, 100]");
+  if (p.bindings !== void 0) {
+    if (!isPlainObject(p.bindings)) fail("bindings must be an object when present");
+    if (p.bindings.autoObserve !== void 0 && typeof p.bindings.autoObserve !== "boolean") {
+      fail("bindings.autoObserve must be boolean when present");
+    }
+  }
   if (!isPlainObject(p.weekly)) fail("weekly missing");
   if (typeof p.weekly.enabled !== "boolean") fail("weekly.enabled must be boolean");
   if (typeof p.weekly.keepReports !== "number" || p.weekly.keepReports < 1 || p.weekly.keepReports > 52) {
@@ -386,4 +392,4 @@ export {
   pruneSnapshots,
   snapshotIfDue
 };
-//# sourceMappingURL=chunk-CRRN6UD3.js.map
+//# sourceMappingURL=chunk-2VRDKVCG.js.map

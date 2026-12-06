@@ -20,6 +20,8 @@
 
 绑定关系与正身身份分开保存。`settings/bindings.json` 只描述普通会话的 `observe` / `deliver` 开关，不保存引擎室身份；正身身份由加密的 `gate.json` 维护。观察和投递都经过同一套会话健康检查：归档会话和子代理首次出现就被摘绑，坏会话或真正拉起失败累计满三拍才自动解绑。
 
+**自动跟随当前会话（v2.5，可选）**：用户策略开关 `bindings.autoObserve` 打开后，用户在哪个会话里发出真实用户消息，该会话就自动加入观察（`observe: true`、`deliver: false`），同时释放此前由自动机制建立的观察绑定——表里最多只有一条 `auto: true` 的行。自动机制只认「本轮由用户侧消息开启」的会话，引擎室、子代理、归档会话和时间注入/投递这类注入轮次都不会抢焦点。手动开（面板/CLI）过的行会清掉 `auto` 标记、从此归用户所有，焦点移动不会释放它。自动绑定不投递；开关默认关，只写用户策略层，面板「会话」页顶部的开关通过 `config.set` 的 `autoObserve` 键读写同一个字段（与 `psyEnabled`、静默时段同一条 policy 回写路径，不进 `ui.json`）。
+
 **为什么拆开会话？** 后台任务需要长上下文、专用工具面和可轮换生命周期；用户会话需要保持自然、低干扰，并拥有完整日常工具。拆开后，两端可以独立演进，也不会互相继承不需要的能力。
 
 ### 1.2 零闲置 Token 原则
@@ -350,6 +352,7 @@ B 站源独立于心跳主循环，由 `BILI_FETCH_INTERVAL_MS` 控制为每两�
 | 心理分区（`profile.psyEnabled`） | 关 | 是否允许写入 |
 | 单条观察摘录（`observe.maxChars`） | 80 字 | 20–2000 |
 | 单跳单会话观察数（`observe.perBeat`） | 10 | 1–100 |
+| 自动跟随观察（`bindings.autoObserve`） | 关 | 布尔；打开后当前会话自动加入观察，焦点移动时释放上一条自动绑定 |
 
 **周报、保留与来源**
 
@@ -568,6 +571,7 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 | `profile_snapshot` / `profile_snapshot_failed` | 流水折叠结果                                         |
 | `profile_snapshot_pruned`                      | 过期历史快照裁剪                                     |
 | `observed` / `observe_error`                   | 会话观察结果                                         |
+| `binding_auto_focus`                           | 自动跟随绑定：`sessionId`、`bound`、`released`       |
 | `cursor_format_discarded`                      | 旧游标格式作废                                       |
 | `weekly_anchored` / `weekly_skipped`           | 周报锚点建立 / 跳过                                  |
 | `weekly_generated`                             | 周报生成                                             |

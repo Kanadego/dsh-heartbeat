@@ -53,6 +53,13 @@ export interface Policy {
   };
   /** Observation depth (v1.8.0): how much of each user message enters the inbox. */
   observe: { maxChars: number; perBeat: number };
+  /** v2.5 auto-focus binding. OPTIONAL so pre-2.5 policy layers still
+   *  validate; absent reads as off. When on, the session the user is talking
+   *  in is observed automatically (one auto binding; the previous one is
+   *  released when the focus moves). Manual bindings are never touched. */
+  bindings?: {
+    autoObserve?: boolean;
+  };
   weekly: {
     enabled: boolean;
     /** v2.0 (item 5): how many past reports the store keeps and the card lists. */
@@ -148,6 +155,15 @@ export function assertPolicy(input: unknown): asserts input is Policy {
   if (!isPlainObject(ob)) fail('observe missing');
   if (typeof ob.maxChars !== 'number' || ob.maxChars < 20 || ob.maxChars > 2000) fail('observe.maxChars must be in [20, 2000]');
   if (typeof ob.perBeat !== 'number' || ob.perBeat < 1 || ob.perBeat > 100) fail('observe.perBeat must be in [1, 100]');
+  // v2.5: auto-focus binding switch. Optional layer; when present every
+  // declared field must be well-typed, and an unknown shape is a hard fail
+  // (a typo'd switch must not silently read as "off").
+  if (p.bindings !== undefined) {
+    if (!isPlainObject(p.bindings)) fail('bindings must be an object when present');
+    if (p.bindings.autoObserve !== undefined && typeof p.bindings.autoObserve !== 'boolean') {
+      fail('bindings.autoObserve must be boolean when present');
+    }
+  }
   if (!isPlainObject(p.weekly)) fail('weekly missing');
   if (typeof p.weekly.enabled !== 'boolean') fail('weekly.enabled must be boolean');
   if (typeof p.weekly.keepReports !== 'number' || p.weekly.keepReports < 1 || p.weekly.keepReports > 52) {

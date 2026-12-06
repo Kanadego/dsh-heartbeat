@@ -68,6 +68,13 @@ interface Policy {
         maxChars: number;
         perBeat: number;
     };
+    /** v2.5 auto-focus binding. OPTIONAL so pre-2.5 policy layers still
+     *  validate; absent reads as off. When on, the session the user is talking
+     *  in is observed automatically (one auto binding; the previous one is
+     *  released when the focus moves). Manual bindings are never touched. */
+    bindings?: {
+        autoObserve?: boolean;
+    };
     weekly: {
         enabled: boolean;
         /** v2.0 (item 5): how many past reports the store keeps and the card lists. */

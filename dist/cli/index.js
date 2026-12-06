@@ -47,7 +47,7 @@ import {
   sendNewMessageHint,
   surfaceSeed,
   weeklyDirPath
-} from "../chunk-MHRAPKES.js";
+} from "../chunk-MFUBCXJW.js";
 import {
   openPath
 } from "../chunk-OCBE2AKW.js";
@@ -56,7 +56,7 @@ import {
   loadPolicy,
   localDayKey,
   pruneAuditFile
-} from "../chunk-CRRN6UD3.js";
+} from "../chunk-2VRDKVCG.js";
 import {
   SNAPSHOT_ARCHIVE_NAME_RE,
   loadProfile,
@@ -716,7 +716,7 @@ async function verbProfile(c) {
       return 0;
     }
     case "snapshot": {
-      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-J6LKNY57.js");
+      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-G2R6PWXD.js");
       const { needed, lines } = snapshotDue(guard, paths.dataDir);
       console.log(`journal ${lines} \u6761\uFF08\u9608\u503C ${SNAPSHOT_THRESHOLD}\uFF09`);
       if (!needed && !rest.includes("--force")) {
@@ -734,7 +734,7 @@ async function verbProfile(c) {
     }
     case "snapshots": {
       const { listSnapshots, readSnapshotFile } = await import("../store-HM6ZMFKS.js");
-      const { resolveRetentionDays } = await import("../snapshot-J6LKNY57.js");
+      const { resolveRetentionDays } = await import("../snapshot-G2R6PWXD.js");
       const days = Number(flag(rest, "--days")) || resolveRetentionDays(guard, paths.dataDir);
       if (!(days > 0)) {
         console.error("--days must be a positive number");
@@ -945,7 +945,7 @@ async function verbSessions(c) {
   const root = path2.join(dshHomeDir(), "sessions");
   let found = 0;
   if (fs2.existsSync(root)) {
-    const { homeSessionId } = await import("../orchestrator-4PJD7QYO.js");
+    const { homeSessionId } = await import("../orchestrator-6B3QEV6Q.js");
     const own = homeSessionId(guard, paths);
     for (const slug of fs2.readdirSync(root)) {
       for (const id of fs2.readdirSync(path2.join(root, slug))) {
@@ -960,11 +960,11 @@ async function verbSessions(c) {
 }
 async function verbBind(c) {
   const { guard, paths, sub, rest } = c;
-  const { loadBindings, addBinding, removeBinding } = await import("../bindings-LTSGGNIH.js");
+  const { loadBindings, addBinding, removeBinding } = await import("../bindings-QU67UXJH.js");
   switch (sub) {
     case "list": {
       const data = loadBindings(guard, paths.settingsDir);
-      const { homeSessionId } = await import("../orchestrator-4PJD7QYO.js");
+      const { homeSessionId } = await import("../orchestrator-6B3QEV6Q.js");
       const own = homeSessionId(guard, paths);
       if (own) console.log(`\u5FC3\u8DF3\u6B63\u8EAB: ${own}\uFF08\u51B3\u7B56\u8F6E\u6B21\u53D1\u751F\u5730\uFF1Bbind remove \u5B83 = \u91CD\u7F6E\u6B63\u8EAB\uFF09`);
       for (const b of data.bindings) {
@@ -992,7 +992,7 @@ async function verbBind(c) {
         return 1;
       }
       console.log(removeBinding(guard, paths.settingsDir, id) ? `UNBOUND ${id}` : "NOT_FOUND");
-      const { resetHomeSession } = await import("../orchestrator-4PJD7QYO.js");
+      const { resetHomeSession } = await import("../orchestrator-6B3QEV6Q.js");
       if (resetHomeSession(guard, paths, id)) {
         console.log("\u6CE8\u610F\uFF1A\u8FD9\u662F\u5FC3\u8DF3\u6B63\u8EAB\u4F1A\u8BDD\u3002\u5DF2\u91CD\u7F6E\u2014\u2014\u4E0B\u6B21\u5FC3\u8DF3\u5C06\u521B\u5EFA\u65B0\u7684\u6B63\u8EAB\u4F1A\u8BDD\uFF08\u65E7\u4F1A\u8BDD\u4E0D\u518D\u6709\u5FC3\u8DF3\uFF09");
       }
@@ -1066,7 +1066,7 @@ async function verbVault(c) {
 async function verbFocus(c) {
   const { sub, rest, decisionLog } = c;
   const { readFocusState, writeFocusState, clearFocusState } = await import("../focus-store-XGTPIVF6.js");
-  const { formatFocusClock } = await import("../orchestrator-4PJD7QYO.js");
+  const { formatFocusClock } = await import("../orchestrator-6B3QEV6Q.js");
   const audit = (entry) => {
     try {
       appendAuditLine(decisionLog, entry);

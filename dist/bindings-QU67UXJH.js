@@ -5,8 +5,9 @@ import {
   loadBindings,
   observeTargets,
   removeBinding,
-  saveBindings
-} from "./chunk-77UYDI2A.js";
+  saveBindings,
+  setFocusBinding
+} from "./chunk-ZY7CB4LE.js";
 import "./chunk-66IUDHCY.js";
 export {
   addBinding,
@@ -15,6 +16,7 @@ export {
   loadBindings,
   observeTargets,
   removeBinding,
-  saveBindings
+  saveBindings,
+  setFocusBinding
 };
-//# sourceMappingURL=bindings-LTSGGNIH.js.map
+//# sourceMappingURL=bindings-QU67UXJH.js.map

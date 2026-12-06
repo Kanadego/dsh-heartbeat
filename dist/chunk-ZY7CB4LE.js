@@ -26,6 +26,7 @@ function addBinding(guard, settingsDir, sessionId, opts = {}) {
   const data = loadBindings(guard, settingsDir);
   const existing = data.bindings.find((b) => b.sessionId === sessionId);
   if (existing) {
+    delete existing.auto;
     existing.deliver = opts.deliver ?? existing.deliver;
     existing.observe = opts.observe ?? existing.observe;
     saveBindings(guard, settingsDir, data);
@@ -55,6 +56,43 @@ function deliverTargets(data) {
 function observeTargets(data) {
   return data.bindings.filter((b) => b.observe);
 }
+function setFocusBinding(guard, settingsDir, sessionId, now = /* @__PURE__ */ new Date()) {
+  const data = loadBindings(guard, settingsDir);
+  const released = [];
+  let changed = false;
+  for (const b of [...data.bindings]) {
+    if (b.sessionId === sessionId || b.auto !== true) continue;
+    released.push(b.sessionId);
+    changed = true;
+    if (b.deliver) {
+      b.observe = false;
+      delete b.auto;
+    } else {
+      data.bindings = data.bindings.filter((x) => x !== b);
+    }
+  }
+  const existing = data.bindings.find((b) => b.sessionId === sessionId);
+  let bound = false;
+  if (existing) {
+    if (existing.auto === true && !existing.observe) {
+      existing.observe = true;
+      changed = true;
+    }
+    bound = existing.observe;
+  } else {
+    data.bindings.push({
+      sessionId,
+      deliver: false,
+      observe: true,
+      addedAt: now.toISOString(),
+      auto: true
+    });
+    bound = true;
+    changed = true;
+  }
+  if (changed) saveBindings(guard, settingsDir, data);
+  return { sessionId, bound, released };
+}
 
 export {
   bindingsFilePath,
@@ -63,6 +101,7 @@ export {
   addBinding,
   removeBinding,
   deliverTargets,
-  observeTargets
+  observeTargets,
+  setFocusBinding
 };
-//# sourceMappingURL=chunk-77UYDI2A.js.map
+//# sourceMappingURL=chunk-ZY7CB4LE.js.map

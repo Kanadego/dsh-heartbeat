@@ -17,6 +17,7 @@ import {
   observeTargets,
   removeBinding,
   saveBindings,
+  setFocusBinding,
 } from '../src/core/bindings.js';
 
 let sandbox = '';
@@ -24,7 +25,7 @@ let guard: ReturnType<typeof createPathGuard>;
 let settingsDir = '';
 
 const read = () => JSON.parse(fs.readFileSync(bindingsFilePath(settingsDir), 'utf8')) as {
-  bindings: { sessionId: string; deliver: boolean; observe: boolean; addedAt: string }[];
+  bindings: { sessionId: string; deliver: boolean; observe: boolean; addedAt: string; auto?: boolean }[];
 };
 
 beforeEach(() => {
@@ -121,4 +122,65 @@ test('saveBindings: writes atomically and creates the settings dir when missing'
   // no temp sibling left behind by the atomic write
   const leftovers = fs.readdirSync(deep).filter((f) => f !== 'bindings.json');
   assert.deepEqual(leftovers, [], 'the tmp file must be renamed away');
+});
+
+// ── v2.5 auto-focus: one auto binding follows the session being talked in ──
+
+const writeRaw = (bindings: Record<string, unknown>[]) => {
+  fs.mkdirSync(settingsDir, { recursive: true });
+  fs.writeFileSync(bindingsFilePath(settingsDir), JSON.stringify({ bindings }, null, 2), 'utf8');
+};
+
+test('setFocusBinding: creates one auto observe binding, delivery off', () => {
+  const r = setFocusBinding(guard, settingsDir, 'session-a');
+  assert.equal(r.bound, true);
+  assert.deepEqual(r.released, []);
+  const b = read().bindings[0]!;
+  assert.equal(b.deliver, false);
+  assert.equal(b.observe, true);
+  assert.equal(b.auto, true);
+});
+
+test('setFocusBinding: moving the focus releases the previous auto binding', () => {
+  setFocusBinding(guard, settingsDir, 'session-a');
+  const r = setFocusBinding(guard, settingsDir, 'session-b');
+  assert.deepEqual(r.released, ['session-a']);
+  assert.deepEqual(read().bindings.map((b) => b.sessionId), ['session-b']);
+});
+
+test('setFocusBinding: a manual binding is never rewritten or released', () => {
+  const manual = addBinding(guard, settingsDir, 'session-m', { deliver: false, observe: true });
+  setFocusBinding(guard, settingsDir, 'session-other');
+  const r = setFocusBinding(guard, settingsDir, 'session-m');
+  assert.equal(r.bound, true);
+  assert.deepEqual(r.released, ['session-other'], 'only the auto row leaves');
+  const b = read().bindings.find((x) => x.sessionId === 'session-m')!;
+  assert.equal(b.auto, undefined);
+  assert.equal(b.addedAt, manual.addedAt);
+});
+
+test('setFocusBinding: a manual observe:off binding stays off (explicit wins)', () => {
+  addBinding(guard, settingsDir, 'session-m', { deliver: true, observe: false });
+  const r = setFocusBinding(guard, settingsDir, 'session-m');
+  assert.equal(r.bound, false);
+  assert.equal(read().bindings[0]!.observe, false);
+});
+
+test('setFocusBinding: a hand-written auto row with delivery keeps the row, drops observe', () => {
+  writeRaw([{ sessionId: 'session-old', deliver: true, observe: true, addedAt: '2026-01-01T00:00:00.000Z', auto: true }]);
+  const r = setFocusBinding(guard, settingsDir, 'session-new');
+  assert.deepEqual(r.released, ['session-old']);
+  const old = read().bindings.find((b) => b.sessionId === 'session-old')!;
+  assert.equal(old.deliver, true, 'the user delivery choice survives the focus move');
+  assert.equal(old.observe, false);
+  assert.equal(old.auto, undefined, 'no longer auto-managed');
+});
+
+test('addBinding: a manual edit takes ownership and clears the auto flag', () => {
+  setFocusBinding(guard, settingsDir, 'session-a');
+  const b = addBinding(guard, settingsDir, 'session-a', { observe: false });
+  assert.equal(b.auto, undefined);
+  setFocusBinding(guard, settingsDir, 'session-b');
+  const a = read().bindings.find((x) => x.sessionId === 'session-a')!;
+  assert.equal(a.observe, false, 'a user-edited row is not released with the focus');
 });

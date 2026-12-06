@@ -104,8 +104,10 @@ interface RpcDeps {
       idleMode: boolean;
       tokenSaver: boolean;
       psyEnabled: boolean;
+      /** v2.5: focus-following observation, stored in the user policy layer. */
+      autoObserve: boolean;
     };
-    set(patch: UiConfig & { psyEnabled?: boolean }): void;
+    set(patch: UiConfig & { psyEnabled?: boolean; autoObserve?: boolean }): void;
   };
 }
 
@@ -485,7 +487,7 @@ function buildEndpoints(deps: Omit<RpcDeps, 'ctx'>, isLive: (sessionId: string) 
         return err('bad-request', 'config.set needs a patch object');
       }
       const keys = Object.keys(patch).filter((k) =>
-        ['intervalMin', 'maxDailySend', 'timeInjectMin', 'statusbar', 'idleMode', 'tokenSaver', 'visionEngine', 'concludeSilentTurn', 'psyEnabled', 'quietStart', 'quietEnd'].includes(k),
+        ['intervalMin', 'maxDailySend', 'timeInjectMin', 'statusbar', 'idleMode', 'tokenSaver', 'visionEngine', 'concludeSilentTurn', 'psyEnabled', 'quietStart', 'quietEnd', 'autoObserve'].includes(k),
       );
       if (keys.length === 0) return err('bad-request', 'config.set has no recognized field');
       try {

@@ -50,6 +50,8 @@ const UI_DEFAULTS = {
   // v2.2.1-native.1: '' = follow data/settings/vision.json / built-in auto.
   visionEngine: '',
   psyEnabled: false,
+  // v2.5: focus-following observation is a policy-layer field surfaced here.
+  autoObserve: false,
 };
 
 beforeEach(() => {
@@ -249,8 +251,16 @@ test('config.set: the card vision engine is a recognised field', async () => {
   assert.equal((r.value as { visionEngine: string }).visionEngine, 'modlens');
 });
 
-test('config.set: the experimental concludeSilentTurn switch is recognised on its own', async () => {
-  const r = await result({ endpoint: 'config.set', concludeSilentTurn: true });
+test('config.set: v2.5 autoObserve is recognised on its own and audited', async () => {
+  const r = await result({ endpoint: 'config.set', autoObserve: true });
+  assert.equal(r.ok, true, 'the policy-layer switch must pass the whitelist alone');
+  assert.equal(setCalls.length, 1);
+  assert.equal((r.value as { autoObserve: boolean }).autoObserve, true);
+  const audit = fs.readFileSync(path.join(workspace().logsDir, 'heartbeat.jsonl'), 'utf8');
+  assert.match(audit, /autoObserve/);
+});
+
+test('config.set: the experimental concludeSilentTurn switch is recognised on its own', async () => {  const r = await result({ endpoint: 'config.set', concludeSilentTurn: true });
   assert.equal(r.ok, true, 'the fixed key name must pass the whitelist alone');
   assert.equal(setCalls.length, 1);
   assert.equal((r.value as { concludeSilentTurn: boolean }).concludeSilentTurn, true);

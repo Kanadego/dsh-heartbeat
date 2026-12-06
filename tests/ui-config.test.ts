@@ -80,6 +80,17 @@ test('policy: updateUserPolicy merges into the user layer and flips psyEnabled o
   // untouched factory fields still come from the factory layer
   assert.equal(updated.heartbeat.intervalMin, policy.heartbeat.intervalMin);
 });
+
+test('policy: updateUserPolicy flips bindings.autoObserve without disturbing neighbours', () => {
+  const before = loadPolicy(guard, paths.configDir, paths.settingsDir);
+  assert.equal(before.bindings?.autoObserve, false); // factory default
+  updateUserPolicy(guard, paths.settingsDir, { bindings: { autoObserve: true } });
+  const after = loadPolicy(guard, paths.configDir, paths.settingsDir);
+  assert.equal(after.bindings?.autoObserve, true);
+  // the rest of the user layer stays put and factory fields survive the merge
+  assert.equal(after.gate.quietHours.start, before.gate.quietHours.start);
+  assert.equal(after.observe.perBeat, before.observe.perBeat);
+});
 test('ui-config: the card vision-engine choice persists, clears, and drops junk', () => {
   // the card writes one of the three engines…
   assert.equal(saveUiConfig(guard, paths.settingsDir, { visionEngine: 'native' }).visionEngine, 'native');
