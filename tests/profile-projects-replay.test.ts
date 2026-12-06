@@ -29,6 +29,7 @@ import {
   journalFilePath,
   persistWithJournal,
   profileFilePath,
+  readRestoreMarker,
   readSnapshotFile,
   rebuildProfile,
   replayJournal,
@@ -384,4 +385,145 @@ test('untilTs bounds project events exactly like profile records', () => {
 
   const full = replayJournal(guard, workspace().dataDir);
   assert.equal(full.projects.seq, 2);
+});
+
+// ── 5b. restore must SURVIVE the heal (rework R1/R2/R3) ─────────────────────
+// A restore deliberately leaves the projection behind the journal. Without a
+// marker the maintenance heal cannot tell that from a lost write and rewrites
+// the restored view away — a restore that silently un-restores on the next
+// beat. These three cases pin both halves: the restore view is protected, and
+// genuine lag is still healed.
+
+/** The restore-view scenario: touch at T1, close at T2, both halves synced to
+ *  "now", then restore to T1+30s. */
+const restoredScenario = (): { asOf: ProjectsState; target: string } => {
+  const later = new Date(Date.parse(T1) + 10 * DAY).toISOString();
+  writeJournalLines([
+    record(T1, [entryAt('第一条', T1)], [touch('proj-alpha', T1)]),
+    record(later, [entryAt('第二条', later)], [close('proj-alpha', later)]),
+  ]);
+  saveJson(guard, profileFilePath(workspace().dataDir), replayJournal(guard, workspace().dataDir).doc);
+  syncProjectsState(guard, workspace().dataDir);
+  const target = new Date(Date.parse(T1) + 30_000).toISOString();
+  restoreAt(guard, workspace().dataDir, target);
+  return { asOf: expectedState([[touch('proj-alpha', T1)]]), target };
+};
+
+test('a restore in effect makes the ordinary heal say none instead of undoing it (R1)', () => {
+  const { asOf } = restoredScenario();
+  assert.deepEqual(loadProjectsState(guard, workspace().dataDir).state, asOf, 'restore wrote the as-of view');
+
+  const synced = syncProjectsState(guard, workspace().dataDir);
+  assert.equal(synced.action, 'none');
+  assert.equal(synced.reason, 'restore in effect');
+
+  // the restored view is still there: seq did not jump back to the journal's
+  // watermark and the close did not reappear
+  const after = loadProjectsState(guard, workspace().dataDir).state;
+  assert.deepEqual(after, asOf);
+  assert.equal(after.seq, 1);
+  assert.equal(after.projects[0]!.closedAt, null, 'the later close must not come back');
+
+  // and the marker confirms it, so verify's disagreement stays a known state
+  const marker = readRestoreMarker(guard, workspace().dataDir);
+  assert.ok(marker, 'restore must leave a marker');
+  assert.equal(marker.untilTs, Date.parse(new Date(Date.parse(T1) + 30_000).toISOString()));
+
+  const lines = readAuditLines<{ event?: string; action?: string; reason?: string }>(auditPath())
+    .filter((l) => l.event === 'projects_state_reconciled');
+  assert.equal(lines[lines.length - 1]!.action, 'none');
+  assert.equal(lines[lines.length - 1]!.reason, 'restore in effect');
+});
+
+test('a fold while a restore is in effect keeps the as-of view and does not heal over it (R2)', () => {
+  const { asOf } = restoredScenario();
+  snapshotProfile(guard, workspace().dataDir);
+
+  assert.deepEqual(loadProjectsState(guard, workspace().dataDir).state, asOf, 'the fold must not heal the restore away');
+  const snap = JSON.parse(JSON.stringify(readSnapshotFile(guard, snapshotFilePath(workspace().dataDir))));
+  assert.deepEqual(snap.projects.projects.map((p: { id: string }) => p.id), ['proj-alpha']);
+  assert.equal(snap.projects.seq, 1, 'the fold baseline is the AS-OF replay, not "now"');
+  assert.equal(snap.projects.projects[0].closedAt, null);
+});
+
+test('the marker protects the restore only: genuine lag is still healed (R3c)', () => {
+  // no restore at all — a plain lost write (projection stopped at seq 0)
+  writeJournalLines([
+    record(T1, [], [touch('proj-alpha', T1)]),
+    record(T2, [], [touch('proj-beta', T2)]),
+  ]);
+  saveProjectsState(guard, workspace().dataDir, { version: 1, seq: 0, projects: [] });
+  assert.equal(readRestoreMarker(guard, workspace().dataDir), null);
+
+  const healed = syncProjectsState(guard, workspace().dataDir);
+  assert.equal(healed.action, 'rewritten', 'without a restore the heal must still run');
+  assert.equal(healed.seqDisk, 0);
+  assert.equal(healed.seqReplay, 2);
+  assert.equal(loadProjectsState(guard, workspace().dataDir).state.seq, 2);
+});
+
+test('restore --at now retires the marker, so the heal resumes (R1)', () => {
+  restoredScenario();
+  assert.ok(readRestoreMarker(guard, workspace().dataDir), 'armed by the past restore');
+
+  const newest = Date.parse(new Date(Date.parse(T1) + 10 * DAY).toISOString());
+  restoreAt(guard, workspace().dataDir, new Date(newest).toISOString());
+  assert.equal(readRestoreMarker(guard, workspace().dataDir), null, 'restoring to now retires the marker');
+
+  const synced = syncProjectsState(guard, workspace().dataDir);
+  assert.notEqual(synced.action, 'failed');
+  assert.equal(loadProjectsState(guard, workspace().dataDir).state.seq, 2, 'the view is current again');
+});
+
+// ── 6b. the maintenance beat actually calls the heal (rework R4) ────────────
+// Without this, phases.ts's one-line wiring could be deleted and every suite
+// would still pass: the beat is the only thing that runs the heal in production.
+
+test('maintenancePhase heals a stale projection on a real beat (R4)', async () => {
+  writeJournalLines([
+    record(T1, [], [touch('proj-alpha', T1)]),
+    record(T2, [], [touch('proj-beta', T2)]),
+    record(T3, [], [touch('proj-alpha', T3)]),
+  ]);
+  // Fold FIRST so the beat's own snapshot step is a no-op (today's snapshot
+  // exists, the journal is far below the line threshold). Without this the
+  // fold's projection write would heal the file and the assertion would pass
+  // even with the beat's syncProjectsState line deleted — the false green the
+  // review found. The stale projection has to be created AFTER the fold.
+  snapshotProfile(guard, workspace().dataDir);
+  saveProjectsState(guard, workspace().dataDir, { version: 1, seq: 0, projects: [] });
+
+  const { maintenancePhase } = await import('../src/core/orchestrator/phases.js');
+  const ctl = new AbortController();
+  const bc = {
+    deps: { guard, paths: workspace(), policy },
+    agent: null,
+    now: Date.now(),
+    signal: ctl.signal,
+  } as unknown as Parameters<typeof maintenancePhase>[0];
+  await maintenancePhase(bc);
+
+  const healed = loadProjectsState(guard, workspace().dataDir);
+  assert.equal(healed.state.seq, 3, 'the beat must repair the projection');
+  assert.deepEqual(healed.state, replayJournal(guard, workspace().dataDir).projects);
+});
+
+test('a whole maintenance beat leaves the restored view alone (R3b)', async () => {
+  const { asOf } = restoredScenario();
+  const { maintenancePhase } = await import('../src/core/orchestrator/phases.js');
+  const ctl = new AbortController();
+  await maintenancePhase({
+    deps: { guard, paths: workspace(), policy },
+    agent: null,
+    now: Date.now(),
+    signal: ctl.signal,
+  } as unknown as Parameters<typeof maintenancePhase>[0]);
+
+  assert.deepEqual(loadProjectsState(guard, workspace().dataDir).state, asOf, 'the beat must not un-restore the projection');
+  assert.equal(loadProjectsState(guard, workspace().dataDir).state.seq, 1);
+  // and the profile half is still as-of: the two halves keep describing the
+  // same instant, which was the whole defect
+  assert.equal(replayJournal(guard, workspace().dataDir).doc.partitions.interest!.entries.length, 2);
+  const { loadProfile } = await import('../src/profile/store.js');
+  assert.equal(loadProfile(guard, profileFilePath(workspace().dataDir)).partitions.interest!.entries.length, 1);
 });

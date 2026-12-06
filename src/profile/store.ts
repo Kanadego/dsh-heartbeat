@@ -1059,7 +1059,10 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
     targetProjects = asOf.projects;
     diff = diffAgainstDisk(disk, target);
     if (isNoDiff(diff) && projectsDivergence(targetProjects, diskProjects) === null) {
-      // genuinely current: report and return without writing anything
+      // genuinely current: report and return without writing anything — but a
+      // restore-to-now still retires the marker, or a stale one would keep
+      // telling the heal that a restore is in effect.
+      try { fs.rmSync(guard.assert(path.join(dataDir, RESTORE_MARKER_FILE)), { force: true }); } catch { /* hint only */ }
       return { restoredTo: newest, backupPath: '', wrote: false, toNow, diff };
     }
   } else {
@@ -1106,6 +1109,19 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
     }
     projectsWrote = rewriteProjectProjection(guard, dataDir, targetProjects, diskProjects).wrote;
   }
+  // The marker tells the heal path that this "behind" view is intentional.
+  // Now-retires it (the view is current again); a past restore arms it. Both
+  // are best effort: a lost marker only costs one skipped heal.
+  try {
+    if (toNow) {
+      fs.rmSync(guard.assert(path.join(dataDir, RESTORE_MARKER_FILE)), { force: true });
+    } else {
+      saveJson(guard, path.join(dataDir, RESTORE_MARKER_FILE), {
+        untilTs: tMs,
+        at: new Date().toISOString(),
+      });
+    }
+  } catch { /* hint only: never fail a restore over it */ }
   report.backupPath = backupPath;
   report.wrote = true;
   report.projectsWrote = projectsWrote;
@@ -1130,6 +1146,54 @@ export interface ProjectsSyncReport {
   /** Watermark the journal replay produces. */
   seqReplay?: number;
   reason?: string;
+}
+
+// ── restore marker (v2.5, rework R1) ─────────────────────────────────────
+// A restore DOES change the materialized view on purpose (the journal never
+// moves), so after one the projection is "behind" the replay by definition.
+// Without a marker the beat heal cannot tell that apart from a lost write and
+// would happily undo the restore. The marker records "a view restore is in
+// effect, up to this instant"; restore --at now is what retires it.
+//
+// It is a HINT, never authority: a missing/corrupt marker costs one skipped
+// heal, so every access is try/catch and collapses to null.
+
+export const RESTORE_MARKER_FILE = 'profile.restore-marker.json';
+
+/** The as-of instant a restore left in effect, or null. Never throws. */
+export function readRestoreMarker(guard: PathGuard, dataDir: string): { untilTs: number } | null {
+  try {
+    const raw = loadJson<{ untilTs?: unknown }>(guard, path.join(dataDir, RESTORE_MARKER_FILE));
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const untilTs = Number((raw as { untilTs?: unknown }).untilTs);
+    if (!Number.isFinite(untilTs)) return null;
+    return { untilTs };
+  } catch {
+    return null;
+  }
+}
+
+/** The ONE judge of "is the projection on disk a restore view, rather than a
+ *  stale file?". Both heal paths call it, so the beat and the fold can never
+ *  disagree: `restoreInEffect` reads the marker and confirms the disk really
+ *  equals the as-of replay (an expired or hand-edited marker fails the check
+ *  and the caller goes back to ordinary healing).
+ *
+ *  Returns null when there is no restore view to protect. */
+export function restoreInEffect(
+  guard: PathGuard,
+  dataDir: string,
+): { projects: ProjectsState; untilTs: number } | null {
+  const marker = readRestoreMarker(guard, dataDir);
+  if (marker === null) return null;
+  let asOf: ProjectsState;
+  try {
+    asOf = replayJournal(guard, dataDir, { untilTs: marker.untilTs }).projects;
+  } catch {
+    return null;
+  }
+  if (projectsDivergence(asOf, loadProjectsState(guard, dataDir)) !== null) return null;
+  return { projects: asOf, untilTs: marker.untilTs };
 }
 
 /** Does any journal text mention a project event array? The live journal is a
@@ -1176,6 +1240,21 @@ export function syncProjectsState(
         audit({ event: 'projects_state_reconciled', action: 'none' });
         return { action: 'none' };
       }
+      // A restore leaves the projection deliberately behind the journal. While
+      // the marker still describes what is on disk, "behind" is the POINT, not
+      // damage — leave it alone. Anything else (no marker, an expired one, a
+      // marker that no longer matches the file) falls through to ordinary heal.
+      const restored = restoreInEffect(guard, dataDir);
+      if (restored) {
+        audit({
+          event: 'projects_state_reconciled',
+          action: 'none',
+          seqDisk: disk.exists && disk.ok ? disk.state.seq : undefined,
+          seqReplay: restored.projects.seq,
+          reason: 'restore in effect',
+        });
+        return { action: 'none', seqReplay: restored.projects.seq, reason: 'restore in effect' };
+      }
     }
 
     const replayed = replayJournal(guard, dataDir);
@@ -1220,7 +1299,9 @@ export function syncProjectsState(
 // persona prose, but it does carry in-flight project ids and renewal times —
 // rebuildable memory about the user, so it wipes with the rest.
 
-const WIPE_FILES = ['profile.json', 'profile_inbox.jsonl', 'profile_journal.jsonl', SNAPSHOT_FILE, 'projects-state.json'];
+// v2.5 rework: the restore marker is memory too — a wipe that left it behind
+// would tell the beat that a (now nonexistent) restore is still in effect.
+const WIPE_FILES = ['profile.json', 'profile_inbox.jsonl', 'profile_journal.jsonl', SNAPSHOT_FILE, 'projects-state.json', RESTORE_MARKER_FILE];
 const WIPE_PATTERNS: RegExp[] = [
   /^profile_journal\.archive-/,
   // v2.4.0: the dated snapshot archives (profile/snapshot.ts) are restore

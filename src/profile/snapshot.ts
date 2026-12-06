@@ -39,6 +39,7 @@ import {
   SNAPSHOT_ARCHIVE_NAME_RE,
   ARCHIVE_PREFIX,
   listSnapshots,
+  restoreInEffect,
   type ProfileSnapshot,
 } from './store.js';
 import { loadProjectsState, saveProjectsState } from './projects.js';
@@ -138,7 +139,12 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
   // would freeze a stale (or mid-restore) view into a restore point forever.
   // Empty project memory omits the field, so an install that never used
   // projects keeps producing snapshots byte-identical to the old format.
-  const baseline = replayed.projects;
+  // A restore in effect means the WANTED view is the as-of one; folding the
+  // current replay instead would freeze "now" into the restore point and the
+  // heal below would then erase the restore itself. One judge, shared with the
+  // maintenance heal (store.ts), so the two can never disagree.
+  const restored = restoreInEffect(guard, dataDir);
+  const baseline = restored ? restored.projects : replayed.projects;
   const projectsBaseline = baseline.projects.length > 0;
   const snapshot: ProfileSnapshot = {
     version: 1,
@@ -153,12 +159,14 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
   // that intentionally rewound the view). Best effort only: the snapshot is
   // already durable and a derived file must never fail a fold — the maintenance
   // sync revisits it next beat anyway.
-  try {
-    const disk = loadProjectsState(guard, dataDir);
-    if (!disk.ok || JSON.stringify(disk.state) !== JSON.stringify(baseline)) {
-      saveProjectsState(guard, dataDir, baseline);
-    }
-  } catch { /* the projection is rebuildable; the journal is the authority */ }
+  if (!restored) {
+    try {
+      const disk = loadProjectsState(guard, dataDir);
+      if (!disk.ok || JSON.stringify(disk.state) !== JSON.stringify(baseline)) {
+        saveProjectsState(guard, dataDir, baseline);
+      }
+    } catch { /* the projection is rebuildable; the journal is the authority */ }
+  }
 
   // Dated archive copy (v2.4.0): the restore point this fold creates. Named
   // after the baseline in epoch ms so listSnapshots/restore can find it
