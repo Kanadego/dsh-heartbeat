@@ -23,10 +23,19 @@ import {
   type ProfileDoc,
   type ProfileEntry,
   type ProfileOp,
+  type ProjectEvent,
 } from './types.js';
 import { checkAddAgainstSchema, type ProfileSchema } from './schema.js';
 import { tryParseJournalRecord } from './shapes.js';
-import { applyProjectEvents, emptyProjectsState, loadProjectsState, saveProjectsState } from './projects.js';
+import {
+  applyProjectEvents,
+  emptyProjectsState,
+  loadProjectsState,
+  parseProjectsState,
+  saveProjectsState,
+  PROJECTS_STATE_FILE,
+  type ProjectsState,
+} from './projects.js';
 import { matchFilesRecursive } from '../core/fs-walk.js';
 import { appendAuditLine } from '../core/audit-log.js';
 
@@ -65,6 +74,13 @@ export interface ProfileSnapshot {
   baselineTs: string;
   recordsFolded: number;
   doc: ProfileDoc;
+  /** v2.5: the project-state baseline as REPLAYED at fold time (never a copy
+   *  of whatever the projection file happened to hold — a lagging projection
+   *  must not be frozen into the basepoint). Optional: a snapshot written
+   *  before v2.5, or one taken while no project was in flight, carries no key
+   *  and means "no project baseline". Readers validate it via
+   *  parseProjectsState, so unknown shapes degrade to the empty state. */
+  projects?: unknown;
 }
 
 export function snapshotFilePath(dataDir: string): string {
@@ -123,16 +139,55 @@ function listArchiveFiles(guard: PathGuard, dataDir: string): string[] {
   }
 }
 
+/** Apply the project events carried by ONE journal record.
+ *
+ *  口径 (must match persistWithJournal's write path): a record that carries a
+ *  non-empty `projects` array advances the projection watermark by exactly one
+ *  step; a record without one never moves seq — that is why a plain profile
+ *  write cannot make the projection look "behind".
+ *
+ *  The events arrive already validated: shapes.ts owns that boundary for every
+ *  foreign shape, and a malformed event array makes the WHOLE line unreadable
+ *  (counted once in badRecords by the caller). Applying them is therefore the
+ *  only thing left to do here — and it still cannot throw the replay. */
+function applyCarriedProjects(
+  projects: ProjectsState,
+  events: ProjectEvent[] | undefined,
+  stats: { badRecords: number },
+): ProjectsState {
+  if (!events || events.length === 0) return projects;
+  try {
+    const reduced = applyProjectEvents(projects, events);
+    return { ...reduced, seq: reduced.seq + 1 };
+  } catch {
+    stats.badRecords += 1;
+    return projects;
+  }
+}
+
+/** Project-state basepoint for a replay: the snapshot's own baseline, parsed and
+ *  seq preserved (the watermark is a fold-time fact, not something a replay may
+ *  invent). Absent, or a payload that does not parse as a state, means "no
+ *  baseline" — seq 0 — exactly like a snapshot written before v2.5. */
+function projectsBasepoint(snap: ProfileSnapshot | null): ProjectsState {
+  if (!snap || snap.projects === undefined || snap.projects === null) return emptyProjectsState();
+  const parsed = parseProjectsState(snap.projects);
+  return parsed.ok ? parsed.state : emptyProjectsState();
+}
+
 /** Replay one JSONL text into `doc`, skipping records at/before the baseline.
  *  `untilTs` (v2.4.0 restore) additionally drops records NEWER than the bound —
- *  undefined keeps the historical behaviour byte-for-byte. */
+ *  undefined keeps the historical behaviour byte-for-byte.
+ *  Returns the project-state accumulator (v2.5): the caller threads the same
+ *  object across the archive shards and the live journal. */
 function replayText(
   doc: ProfileDoc,
   text: string,
   baselineTs: string,
   stats: { records: number; truncatedTail: number; badRecords: number; isLive: boolean },
-  untilTs?: number,
-): void {
+  untilTs: number | undefined,
+  projects: ProjectsState,
+): ProjectsState {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i]!.trim();
@@ -181,7 +236,12 @@ function replayText(
     } catch {
       stats.badRecords += 1;
     }
+    // Project events ride the SAME filtering (baseline skip + untilTs bound
+    // above): a record outside the window contributes neither profile nor
+    // project state, and a restore must roll both back together.
+    projects = applyCarriedProjects(projects, rec.projects, stats);
   }
+  return projects;
 }
 
 function bucketFor(doc: ProfileDoc, partition: Partition): { entries: ProfileEntry[] } {
@@ -240,16 +300,21 @@ export function replayJournal(guard: PathGuard, dataDir: string, opts: ReplayOpt
   const doc = snap ? snap.doc : emptyProfile();
   const baselineTs = snap?.baselineTs ?? '';
   const stats = { records: snap?.recordsFolded ?? 0, truncatedTail: 0, badRecords: 0, isLive: false };
+  // Project state replays on the SAME window as the profile: basepoint from the
+  // snapshot's own baseline (seq preserved), then every record the filters let
+  // through contributes its events. Archive-shard bad records count too (a bad
+  // batch is a bad batch whether or not it was folded yet).
+  let projects = projectsBasepoint(snap);
   for (const file of listArchiveFiles(guard, dataDir)) {
     try {
       // shard record counts are not reported (the snapshot already folded
       // them); only the live journal's torn tail is meaningful.
-      replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false }, untilTs);
+      projects = replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false }, untilTs, projects);
     } catch { /* unreadable shard: skip */ }
   }
   stats.isLive = true;
-  replayText(doc, readText(guard, journalFilePath(dataDir), ''), baselineTs, stats, untilTs);
-  return { doc, truncatedTail: stats.truncatedTail, records: stats.records, badRecords: stats.badRecords };
+  projects = replayText(doc, readText(guard, journalFilePath(dataDir), ''), baselineTs, stats, untilTs, projects);
+  return { doc, truncatedTail: stats.truncatedTail, records: stats.records, badRecords: stats.badRecords, projects };
 }
 
 /** Every plaintext journal text in chronological order: archive shards first,
@@ -664,6 +729,11 @@ export interface ReplayResult {
   records: number;
   /** Journal lines that neither parsed nor replayed (counted, never fatal). */
   badRecords?: number;
+  /** v2.5: the project state as replayed off the same basepoint/window as
+   *  `doc`. Always present — an empty state (seq 0) means "no project events in
+   *  this window", never "unknown". This is the ONLY authoritative read path
+   *  for projects-state.json; the file itself is a derived projection. */
+  projects: ProjectsState;
 }
 
 export interface VerifyReport {
@@ -673,7 +743,57 @@ export interface VerifyReport {
   records: number;
 }
 
-/** profile verify: replay vs disk, report first divergence, never fix. */
+/** Canonical JSON of a project state for comparison: both sides come out of
+ *  parseProjectsState, which already sorts projects by id and fixes the key
+ *  order, so a plain stringify is a faithful normalized compare. */
+function canonicalProjectsJson(state: ProjectsState): string {
+  return JSON.stringify({ version: state.version, seq: state.seq, projects: state.projects });
+}
+
+/** Project-state divergence between the journal replay and the disk projection.
+ *
+ *  Rules (DESIGN-NEXT §9-F20):
+ *  - no file at all + nothing replayed → equal (older installs are NOT broken
+ *    by v2.5);
+ *  - the projection exists but cannot be parsed → divergence: it is a broken
+ *    derived view, and saying "ok" would hide that;
+ *  - otherwise compare version + seq + projects by value.
+ *  The reported id names the first differing project, so an operator can tell
+ *  WHICH project drifted without seeing any content. */
+function projectsDivergence(replayed: ProjectsState, disk: ReturnType<typeof loadProjectsState>): { id: string; expected: string; actual: string } | null {
+  if (!disk.exists) {
+    const empty = canonicalProjectsJson(replayed) === canonicalProjectsJson(emptyProjectsState());
+    return empty
+      ? null
+      : {
+          id: '(projects)',
+          expected: 'present in journal replay',
+          actual: 'projects-state.json missing on disk',
+        };
+  }
+  if (!disk.ok) {
+    return { id: '(projects)', expected: 'a readable project state', actual: 'projects-state.json unreadable' };
+  }
+  if (canonicalProjectsJson(disk.state) === canonicalProjectsJson(replayed)) return null;
+  if (disk.state.seq !== replayed.seq) {
+    return { id: '(projects)', expected: `seq ${replayed.seq}`, actual: `seq ${disk.state.seq}` };
+  }
+  const diskById = new Map(disk.state.projects.map((p) => [p.id, JSON.stringify(p)]));
+  const replayById = new Map(replayed.projects.map((p) => [p.id, JSON.stringify(p)]));
+  for (const [id, json] of replayById) {
+    const at = diskById.get(id);
+    if (at === undefined) return { id: `(projects:${id})`, expected: 'present in journal replay', actual: 'absent on disk' };
+    if (at !== json) return { id: `(projects:${id})`, expected: 'differs from journal replay', actual: 'differs on disk' };
+  }
+  for (const id of diskById.keys()) {
+    if (!replayById.has(id)) return { id: `(projects:${id})`, expected: 'absent in journal replay', actual: 'present on disk' };
+  }
+  return { id: '(projects)', expected: 'state equal to journal replay', actual: 'state differs on disk' };
+}
+
+/** profile verify: replay vs disk, report first divergence, never fix.
+ *  v2.5 verifies the project projection too — it is memory about the user that
+ *  can silently rot, and the journal is the only thing that can prove it. */
 export function verifyProfile(guard: PathGuard, dataDir: string): VerifyReport {
   const replayed = replayJournal(guard, dataDir);
   const onDisk = loadProfile(guard, profileFilePath(dataDir));
@@ -682,21 +802,85 @@ export function verifyProfile(guard: PathGuard, dataDir: string): VerifyReport {
   const strip = (doc: ProfileDoc): string =>
     JSON.stringify(doc.partitions, (k, v) => (['id', 'supersededBy', 'validFrom', 'createdAt', 'updatedAt', 'retiredAt'].includes(k) ? '<norm>' : v));
   const ok = strip(replayed.doc) === strip(onDisk);
-  if (ok) return { ok: true, truncatedTail: replayed.truncatedTail, records: replayed.records };
-  // first divergence: first entry id present in only one view
-  const diskIds = new Set([...PARTITIONS].flatMap((p) => onDisk.partitions[p]!.entries.map((e) => e.content)));  const replayIds = new Set([...PARTITIONS].flatMap((p) => replayed.doc.partitions[p]!.entries.map((e) => e.content)));
-  const onlyDisk = [...diskIds].find((c) => !replayIds.has(c));
-  const onlyReplay = [...replayIds].find((c) => !diskIds.has(c));
+  const projectsIssue = ok ? projectsDivergence(replayed.projects, loadProjectsState(guard, dataDir)) : null;
+  if (ok && !projectsIssue) return { ok: true, truncatedTail: replayed.truncatedTail, records: replayed.records };
+  if (!ok) {
+    // first divergence: first entry id present in only one view
+    const diskIds = new Set([...PARTITIONS].flatMap((p) => onDisk.partitions[p]!.entries.map((e) => e.content)));  const replayIds = new Set([...PARTITIONS].flatMap((p) => replayed.doc.partitions[p]!.entries.map((e) => e.content)));
+    const onlyDisk = [...diskIds].find((c) => !replayIds.has(c));
+    const onlyReplay = [...replayIds].find((c) => !diskIds.has(c));
+    return {
+      ok: false,
+      firstDivergence: {
+        id: onlyDisk ?? onlyReplay ?? '(content)',
+        expected: onlyReplay ? 'absent in journal replay' : 'present in journal replay',
+        actual: onlyDisk ? 'present on disk' : 'absent on disk',
+      },
+      truncatedTail: replayed.truncatedTail,
+      records: replayed.records,
+    };
+  }
   return {
     ok: false,
-    firstDivergence: {
-      id: onlyDisk ?? onlyReplay ?? '(content)',
-      expected: onlyReplay ? 'absent in journal replay' : 'present in journal replay',
-      actual: onlyDisk ? 'present on disk' : 'absent on disk',
-    },
+    firstDivergence: projectsIssue!,
     truncatedTail: replayed.truncatedTail,
     records: replayed.records,
   };
+}
+
+/** Absolute path of the project-state projection for `dataDir`. */
+function projectsAbs(dataDir: string): string {
+  return path.join(dataDir, PROJECTS_STATE_FILE);
+}
+
+/** First free `<base>.before-restore-<stamp>[-N]` path. Callers pass either the
+ *  profile's or the projection's file name; same-second restores get a suffix,
+ *  never an overwrite. */
+function freeBackupPath(guard: PathGuard, dataDir: string, base: string, stamp: string): string {
+  let candidate = path.join(dataDir, `${base}.before-restore-${stamp}`);
+  let n = 1;
+  while (fs.existsSync(guard.assert(candidate))) {
+    candidate = path.join(dataDir, `${base}.before-restore-${stamp}-${n}`);
+    n += 1;
+  }
+  return candidate;
+}
+
+/** "Non-empty" project state: it holds at least one project OR the watermark
+ *  moved off zero (a batch of events that reduced to nothing still means the
+ *  projection has consumed records). */
+function hasProjectState(state: ProjectsState): boolean {
+  return state.projects.length > 0 || state.seq > 0;
+}
+
+/** Rewrite projects-state.json from a replay result, but only when there is
+ *  something to write: a non-empty replay, or a file already on disk that is
+ *  now stale. An install that never used projects must not acquire a new empty
+ *  file just because someone ran rebuild/restore.
+ *
+ *  Never throws: the projection is derived, so a failed write is a missed
+ *  self-heal, not a failed rebuild — the next successful write or a beat's
+ *  syncProjectsState heals it. */
+function rewriteProjectProjection(
+  guard: PathGuard,
+  dataDir: string,
+  replayed: ProjectsState,
+  disk: ReturnType<typeof loadProjectsState>,
+): { wrote: boolean } {
+  if (!hasProjectState(replayed) && !disk.exists) return { wrote: false };
+  try {
+    saveProjectsState(guard, dataDir, replayed);
+    return { wrote: true };
+  } catch (e) {
+    try {
+      appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), {
+        event: 'projects_projection_write_failed',
+        error: String(e).slice(0, 160),
+        journalAppended: true,
+      });
+    } catch { /* audit must never break the caller */ }
+    return { wrote: false };
+  }
 }
 
 export interface RebuildReport {
@@ -704,6 +888,10 @@ export interface RebuildReport {
   truncatedTail: number;
   records: number;
   wrote: boolean;
+  /** v2.5: the project projection was (re)written from the replay. */
+  projectsWrote?: boolean;
+  /** seq the written project projection carries (the replay watermark). */
+  projectsSeq?: number;
 }
 
 /** profile rebuild: journal is authoritative; atomic replace; torn tail reported. */
@@ -714,15 +902,25 @@ export function rebuildProfile(
 ): RebuildReport & { diffSummary?: string } {
   const replayed = replayJournal(guard, dataDir);
   const target = profileFilePath(dataDir);
+  const diskProjects = loadProjectsState(guard, dataDir);
   if (opts.check) {
     const onDisk = loadProfile(guard, target);
-    const same = JSON.stringify(onDisk) === JSON.stringify(replayed.doc);
+    const profileSame = JSON.stringify(onDisk) === JSON.stringify(replayed.doc);
+    // The project projection is part of "the materialized view": a rebuild must
+    // be able to prove the WHOLE derived state matches the journal, not just
+    // the persona half. Missing file + nothing replayed is still "same".
+    const projectsIssue = projectsDivergence(replayed.projects, diskProjects);
+    const same = profileSame && projectsIssue === null;
     return {
       ok: same,
       truncatedTail: replayed.truncatedTail,
       records: replayed.records,
       wrote: false,
-      diffSummary: same ? 'no diff' : 'materialized view differs from journal replay',
+      diffSummary: !profileSame
+        ? 'materialized view differs from journal replay'
+        : projectsIssue
+          ? `project projection differs from journal replay (${projectsIssue.id})`
+          : 'no diff',
     };
   }
   saveJson(guard, target, replayed.doc);
@@ -734,7 +932,15 @@ export function rebuildProfile(
       `rebuild truncated ${replayed.truncatedTail} torn line(s) at journal tail; ${replayed.records} records applied\n`,
     );
   }
-  return { ok: true, truncatedTail: replayed.truncatedTail, records: replayed.records, wrote: true };
+  const projects = rewriteProjectProjection(guard, dataDir, replayed.projects, diskProjects);
+  return {
+    ok: true,
+    truncatedTail: replayed.truncatedTail,
+    records: replayed.records,
+    wrote: true,
+    projectsWrote: projects.wrote,
+    projectsSeq: replayed.projects.seq,
+  };
 }
 
 // ── point-in-time restore (v2.4.0, dev plan §二3 / §四9-11) ────────────────
@@ -772,6 +978,11 @@ export interface RestoreReport {
   toNow: boolean;
   /** Disk view vs as-of view (informational; always computed). */
   diff: RestoreDiff;
+  /** v2.5: the project projection was rolled back with the profile. */
+  projectsWrote?: boolean;
+  /** Pre-restore backup of the project projection; '' when none was written
+   *  (dry-run, no file to back up, or genuinely nothing written). */
+  projectsBackupPath?: string;
 }
 
 const isNoDiff = (d: RestoreDiff): boolean => d.added === 0 && d.removed === 0 && d.changed === 0;
@@ -836,15 +1047,25 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
   // the basepoint and bound the records — restore must not re-implement it.
   let target: ProfileDoc;
   let diff: RestoreDiff;
+  // Project state follows the same bound: the as-of view is a replay, so it
+  // carries the project state that was true at that instant — never the
+  // current one (a restore that rewound the persona but not the project list
+  // would leave the two halves describing different moments).
+  let targetProjects: ProjectsState;
+  const diskProjects = loadProjectsState(guard, dataDir);
   if (toNow) {
-    target = replayJournal(guard, dataDir, { untilTs: newest }).doc;
+    const asOf = replayJournal(guard, dataDir, { untilTs: newest });
+    target = asOf.doc;
+    targetProjects = asOf.projects;
     diff = diffAgainstDisk(disk, target);
-    if (isNoDiff(diff)) {
+    if (isNoDiff(diff) && projectsDivergence(targetProjects, diskProjects) === null) {
       // genuinely current: report and return without writing anything
       return { restoredTo: newest, backupPath: '', wrote: false, toNow, diff };
     }
   } else {
-    target = replayJournal(guard, dataDir, { untilTs: tMs }).doc;
+    const asOf = replayJournal(guard, dataDir, { untilTs: tMs });
+    target = asOf.doc;
+    targetProjects = asOf.projects;
     diff = diffAgainstDisk(disk, target);
   }
   const report: RestoreReport = {
@@ -862,21 +1083,126 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
     // pre-restore backup first (atomic plaintext copy of the encrypted
     // container — byte-identical, still DPAPI-readable on this machine)
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    let candidate = path.join(dataDir, `profile.json.before-restore-${stamp}`);
-    let n = 1;
-    while (fs.existsSync(guard.assert(candidate))) {
-      candidate = path.join(dataDir, `profile.json.before-restore-${stamp}-${n}`);
-      n += 1;
-    }
+    const candidate = freeBackupPath(guard, dataDir, 'profile.json', stamp);
     writeText(guard, candidate, fs.readFileSync(guard.assert(profileAbs), 'utf8'));
     backupPath = candidate;
   }
   saveJson(guard, profileAbs, target);
+
+  // Project projection: same backup-first discipline as profile.json, and only
+  // when the as-of state has something to say (or a file is already there).
+  // A backup failure must not abort the restore — the profile half is the
+  // primary payload and the projection is rebuildable from the journal.
+  let projectsBackupPath = '';
+  let projectsWrote = false;
+  if (hasProjectState(targetProjects) || diskProjects.exists) {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    if (fs.existsSync(guard.assert(projectsAbs(dataDir)))) {
+      try {
+        const candidate = freeBackupPath(guard, dataDir, PROJECTS_STATE_FILE, stamp);
+        writeText(guard, candidate, fs.readFileSync(guard.assert(projectsAbs(dataDir)), 'utf8'));
+        projectsBackupPath = candidate;
+      } catch { /* backup is a courtesy: proceed with the write */ }
+    }
+    projectsWrote = rewriteProjectProjection(guard, dataDir, targetProjects, diskProjects).wrote;
+  }
   report.backupPath = backupPath;
   report.wrote = true;
+  report.projectsWrote = projectsWrote;
+  report.projectsBackupPath = projectsBackupPath;
   return report;
 }
 
+// ── projection self-heal (v2.5, DESIGN-NEXT §9-F20) ──────────────────────
+// projects-state.json is a pure projection of the journal's project events, and
+// the write path is deliberately lossy (a beat must never fail because a
+// derived file did not): a write can fail, and a restore legitimately rewinds
+// the view. Something has to notice and heal it — that is this function, run on
+// the maintenance beat right after the fold.
+
+export interface ProjectsSyncReport {
+  /** none: nothing to do (cheap gate went no); unchanged: disk already equals
+   *  the replay; rewritten: disk was behind, now healed; rebuilt: disk missing
+   *  or unreadable, recreated from the journal; failed: the write threw. */
+  action: 'none' | 'unchanged' | 'rewritten' | 'rebuilt' | 'failed';
+  /** Watermark on disk BEFORE the sync (absent when there was no file). */
+  seqDisk?: number;
+  /** Watermark the journal replay produces. */
+  seqReplay?: number;
+  reason?: string;
+}
+
+/** Does any journal text mention a project event array? The live journal is a
+ *  single decrypt; a plaintext record always names the key literally, so this
+ *  is a cheap pre-filter, not a parser. */
+const PROJECTS_KEY_RE = /"projects"\s*:\s*\[/;
+
+/** Reconcile the on-disk project projection with the journal.
+ *
+ *  Cheap gate first: no file on disk AND no project events in the LIVE journal
+ *  → nothing can have moved, so answer 'none' without reading a single shard
+ *  or parsing a record. (Archive shards are already folded: their events live
+ *  in the snapshot baseline, which the disk file — if any — was derived from.
+ *  A missing file whose events exist only in shards is rebuild's business, not
+ *  this beat's.)
+ *
+ *  Past the gate the journal is authoritative: one full replay, one comparison,
+ *  one write. NEVER throws — a beat's maintenance phase must survive a broken
+ *  projection, which is the whole reason this function exists.
+ *
+ *  Audits exactly one line, `projects_state_reconciled`, carrying the action and
+ *  the two watermarks. Never project ids, never content: the audit file is
+ *  plaintext. */
+export function syncProjectsState(
+  guard: PathGuard,
+  dataDir: string,
+  opts: { force?: boolean } = {},
+): ProjectsSyncReport {
+  const audit = (entry: Record<string, unknown>): void => {
+    try {
+      appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), entry);
+    } catch { /* audit must never break the beat */ }
+  };
+  try {
+    const disk = loadProjectsState(guard, dataDir);
+    if (!opts.force) {
+      let live = '';
+      try {
+        live = readText(guard, journalFilePath(dataDir), '');
+      } catch {
+        live = '';
+      }
+      if (!disk.exists && !PROJECTS_KEY_RE.test(live)) {
+        audit({ event: 'projects_state_reconciled', action: 'none' });
+        return { action: 'none' };
+      }
+    }
+
+    const replayed = replayJournal(guard, dataDir);
+    const seqReplay = replayed.projects.seq;
+    const seqDisk = disk.exists && disk.ok ? disk.state.seq : undefined;
+    const watermarks = seqDisk === undefined ? { seqReplay } : { seqDisk, seqReplay };
+    if (projectsDivergence(replayed.projects, disk) === null) {
+      audit({ event: 'projects_state_reconciled', action: 'unchanged', ...watermarks });
+      return { action: 'unchanged', ...watermarks };
+    }
+    const action: 'rebuilt' | 'rewritten' = !disk.exists || !disk.ok ? 'rebuilt' : 'rewritten';
+    // The projection is now known to be missing/broken/stale, so the write is
+    // unconditional — hasProjectState's 'nothing to say' rule must not veto a
+    // heal that was explicitly requested by a file being there.
+    const written = rewriteProjectProjection(guard, dataDir, replayed.projects, { ...disk, exists: true });
+    if (!written.wrote) {
+      audit({ event: 'projects_state_reconciled', action: 'failed', ...watermarks, reason: 'write failed' });
+      return { action: 'failed', ...watermarks, reason: 'write failed' };
+    }
+    audit({ event: 'projects_state_reconciled', action, ...watermarks });
+    return { action, ...watermarks };
+  } catch (e) {
+    const reason = String(e).slice(0, 160);
+    audit({ event: 'projects_state_reconciled', action: 'failed', reason });
+    return { action: 'failed', reason };
+  }
+}
 // ── wipe (HB-21, 2026-10-17) ───────────────────────────────────────────────
 // `profile wipe` used to delete three files: the materialized view, the inbox
 // and the live journal. The journal is the authority, and its history lives on
@@ -903,6 +1229,9 @@ const WIPE_PATTERNS: RegExp[] = [
   // backups restoreAt writes. Keep in sync with SNAPSHOT_ARCHIVE_NAME_RE above.
   /^profile_snapshot\.\d+\.json$/,
   /^profile\.json\.before-restore-\d{14}(-\d+)?$/,
+  // v2.5: restoreAt backs the project projection up the same way, and those
+  // backups are rebuildable project memory — same hole, same fix.
+  /^projects-state\.json\.before-restore-\d{14}(-\d+)?$/,
   /\.bak-migrate-\d{14}$/,
   /\.incoming-\d{14}$/,
 ];
