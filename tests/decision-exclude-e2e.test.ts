@@ -22,7 +22,10 @@ import path from 'node:path';
 import { initWorkspace, resetWorkspaceForTest, workspace } from '../src/core/paths.js';
 import { createPathGuard } from '../src/core/path-guard.js';
 import { resetRuntimeForTest, setRuntime } from '../src/core/runtime.js';
-import { readAuditLines } from '../src/core/audit-log.js';
+import { appendAuditLine, readAuditLines } from '../src/core/audit-log.js';
+import { loadPolicy } from '../src/config/load.js';
+import { loadProfileSchema } from '../src/profile/schema.js';
+import { commitOps } from '../src/profile/commit.js';
 import { addBinding } from '../src/core/bindings.js';
 import { resetSessionGateCache } from '../src/core/session-gate.js';
 import { resetConcludeRequested } from '../src/seeds/report.js';
@@ -30,6 +33,8 @@ import { loadPool, savePool, seedsFilePath } from '../src/seeds/pool.js';
 import { beat, resetHomeAgent, type OrchestratorDeps } from '../src/core/orchestrator.js';
 import { resetDroppedStreak } from '../src/core/orchestrator/expression.js';
 import { readBeatState, readLastExclude, writeBeatState } from '../src/core/orchestrator/home/beat-state.js';
+import { saveJson } from '../src/vault/vault.js';
+import { screenJsonPath } from '../src/screen/screenpulse.js';
 import type { Policy } from '../src/config/schema.js';
 
 let sandbox = '';
@@ -140,7 +145,7 @@ interface Harness {
 }
 
 /** 真 beat 的最小宿主：home 回答决策 JSON，bound 会话照常出声。 */
-function makeHarness(decisionRaw: string, spoken: string): Harness {
+function makeHarness(decisionRaw: string, spoken: string, policy: Policy = POLICY): Harness {
   const paths = { ...workspace(), assetsDir: path.join(sandbox, 'missing-assets') };
   fs.mkdirSync(paths.settingsDir, { recursive: true });
   // 兴趣为空：wander/refill 留在外面，本跳唯一的模型回合就是决策轮 + 投递轮。
@@ -189,11 +194,11 @@ function makeHarness(decisionRaw: string, spoken: string): Harness {
     logger: { info: () => {}, warn: () => {}, error: () => {} },
     effect: (fn: () => unknown) => { fn(); return () => {}; },
   };
-  const deps = { ctx, paths, guard, policy: POLICY } as unknown as OrchestratorDeps;
+  const deps = { ctx, paths, guard, policy } as unknown as OrchestratorDeps;
   setRuntime({
     paths,
     guard,
-    policy: POLICY,
+    policy,
     flags: {
       statusbarEnabled: () => false,
       timeInjectMin: () => 0,
@@ -205,11 +210,32 @@ function makeHarness(decisionRaw: string, spoken: string): Harness {
   return { deps, decisionPrompts, deliveredPrompts };
 }
 
-/** 一次真 beat：素材池 s1/s2 + 一个 deliver 绑定目标。 */
-async function runBeat(decisionRaw: string, spoken = '今天这条素材挺有意思。'): Promise<Harness> {
-  seedPool(['s1', 's2'], { s1: '素材一的正文甲', s2: '素材二的正文乙' });
+/** 一次真 beat：素材池（默认 s1/s2）+ 一个 deliver 绑定目标。
+ *  policy / ids 可选：连击类用例要放宽闸门并多造候选，默认值与既有用例保持一致。 */
+async function runBeat(
+  decisionRaw: string,
+  spoken = '今天这条素材挺有意思。',
+  opts: { policy?: Policy; ids?: string[]; screenProcess?: string } = {},
+): Promise<Harness> {
+  const ids = opts.ids ?? ['s1', 's2'];
+  seedPool(ids, { s1: '素材一的正文甲', s2: '素材二的正文乙' });
   addBinding(guard, workspace().settingsDir, 'session-bound', { deliver: true });
-  const harness = makeHarness(decisionRaw, spoken);
+  // 窗口分类在沙箱里只能走 gate 的快照兜底（frontwin.ps1 在 missing-assets 下，
+  // live 探测必失败）：一条新鲜的 screen.json 就够让 classifyWindow 判 idle——
+  // 未知进程、非全屏 → 闲。没有这条快照时窗口是 unknown。
+  if (opts.screenProcess) {
+    saveJson(guard, screenJsonPath(workspace()), {
+      title: '任务管理器',
+      process: opts.screenProcess,
+      pid: 4242,
+      rect: { left: 120, top: 120, right: 1000, bottom: 760 },
+      screen: [1920, 1080],
+      focus: { title: '任务管理器', process: opts.screenProcess, pid: 4242 },
+      windows: [],
+      captured_at: new Date().toISOString(),
+    });
+  }
+  const harness = makeHarness(decisionRaw, spoken, opts.policy ?? POLICY);
   try {
     await beat(harness.deps, 'wake');
   } finally {
@@ -393,4 +419,138 @@ test('(f) 连续 3 跳被边界筛空：第 3 跳补一条 expression_dropped_st
   assert.equal(streakRows.length, 1);
   assert.equal(streakRows[0]!.consecutive, 3);
   assert.equal(streakRows[0]!.why, 'all candidates excluded');
+});
+
+test('(g10) 投递成功会清零连击：DROP×3 → OK → DROP×3 后段重新从 1 数到 3', async () => {
+  // H-04 复位守卫（expression.ts:325 `droppedStreak = 0`）此前零覆盖：删掉这行，
+  // 全量 1120 例仍全绿。本用例把一次成功投递夹在两段丢弃之间，后段必须重新数
+  // 1/2/3，而不是接着前段的 4/5/6 涨——那正是「计数没归零」的唯一可观测形态。
+  // 闸门层：投递成功后 30 分钟冷却会把后段三跳挡在 silent、根本走不到决策轮，
+  // 所以冷却归零、日上限放宽；三个候选保证每跳都有东西可排。
+  const policy: Policy = {
+    ...POLICY,
+    gate: { ...POLICY.gate, maxDailySend: 100, cooldownMinutes: 0 },
+  };
+  const ids = ['s1', 's2', 's3'];
+  const allExcluded = '{"seed_ids":[],"exclude":[{"id":"s1","why":"flat"},{"id":"s2","why":"flat"},{"id":"s3","why":"flat"}]}';
+  const delivered = '{"seed_ids":["s1"]}';
+  const streaksPerBeat: AuditEntry[][] = [];
+  const spokePerBeat: number[] = [];
+  const deliveredPerBeat: number[] = [];
+  for (let beatNo = 1; beatNo <= 7; beatNo += 1) {
+    const before = auditEvents().length;
+    resetHomeAgent();
+    const { deliveredPrompts } = await runBeat(beatNo === 4 ? delivered : allExcluded, undefined, { policy, ids });
+    const fresh = auditEvents().slice(before);
+    streaksPerBeat.push(fresh.filter((e) => e.event === 'expression_dropped_streak'));
+    spokePerBeat.push(fresh.filter((e) => e.event === 'spoke').length);
+    deliveredPerBeat.push(deliveredPrompts.length);
+    // 丢弃段每跳都必须留下 expression_dropped，证明这一跳真的走到了决策轮。
+    assert.equal(
+      fresh.filter((e) => e.event === 'expression_dropped').length,
+      beatNo === 4 ? 0 : 1,
+      `beat ${beatNo} 的丢弃行数量不对`,
+    );
+  }
+  // 前段：第 1、2 跳不告警，第 3 跳出一条 consecutive === 3。
+  assert.deepEqual(streaksPerBeat.slice(0, 2).map((rows) => rows.length), [0, 0]);
+  assert.equal(streaksPerBeat[2]!.length, 1);
+  assert.equal(streaksPerBeat[2]![0]!.consecutive, 3);
+  // 第 4 跳真的投递成功（有 spoke 审计、表达轮跑过），且不产生连击行。
+  assert.equal(spokePerBeat[3], 1);
+  assert.equal(deliveredPerBeat[3], 1);
+  assert.equal(streaksPerBeat[3]!.length, 0);
+  // 后段：复位后第 5、6 跳没有告警，第 7 跳才 1 条且还是 3——不是 4/5/6。
+  assert.equal(streaksPerBeat[4]!.length, 0);
+  assert.equal(streaksPerBeat[5]!.length, 0);
+  assert.equal(streaksPerBeat[6]!.length, 1);
+  assert.equal(streaksPerBeat[6]![0]!.consecutive, 3);
+});
+
+test('(g11) consecutive 不是常量：4 连报 4、5 连报 5（字面量）', async () => {
+  // 把 expression.ts:346 的 `consecutive: droppedStreak` 写成常量 3，现有用例
+  // 只钉第 3 跳，全量仍全绿。这里连丢 5 跳，逐跳读审计里的字面量——3、4、5。
+  const allExcluded = '{"seed_ids":["s1"],"exclude":[{"id":"s1","why":"flat"},{"id":"s2","why":"flat"}]}';
+  const consecutivePerAlert: unknown[] = [];
+  const whyPerAlert: unknown[] = [];
+  for (let beatNo = 1; beatNo <= 5; beatNo += 1) {
+    const before = auditEvents().length;
+    resetHomeAgent();
+    await runBeat(allExcluded);
+    const streaks = auditEvents().slice(before).filter((e) => e.event === 'expression_dropped_streak');
+    if (beatNo < 3) {
+      assert.equal(streaks.length, 0, `beat ${beatNo} 不该提前告警`);
+    } else {
+      assert.equal(streaks.length, 1, `beat ${beatNo} 应有一条告警`);
+      consecutivePerAlert.push(streaks[0]!.consecutive);
+      whyPerAlert.push(streaks[0]!.why);
+    }
+  }
+  assert.deepEqual(consecutivePerAlert, [3, 4, 5]);
+  assert.deepEqual(whyPerAlert, ['all candidates excluded', 'all candidates excluded', 'all candidates excluded']);
+});
+
+test('(gq) 决策轮提示词真的带上沟通边界与风格提示（端到端）', async () => {
+  // 8b 最容易「顺手删掉」的是 expression.ts:186-188 两行条件展开：删掉后边界与
+  // 风格提示根本不进提示词，全量仍全绿。这里断言真 beat 的决策轮提示词正文，
+  // 不是只测 buildRuminationPrompt 纯函数。
+  // boundary 造数走画像正规写入口（commitOps）：comm/stable + subTopic 词表内的
+  // 话题，content 命中回避正则（不喜欢 + 聊），不手搓加密文件。
+  appendAuditLine(path.join(workspace().dataDir, 'logs', 'heartbeat.jsonl'), { event: 'gq_seed' });
+  const policy = loadPolicy(guard, workspace().configDir, workspace().settingsDir);
+  const schema = loadProfileSchema(workspace()).schema;
+  assert.ok(schema, 'profile-schema.json 应可加载');
+  const outcome = commitOps(guard, workspace().dataDir, [{
+    op: 'ADD',
+    partition: 'comm',
+    topic: 'boundary',
+    subTopic: 'rules',
+    content: '不喜欢聊股票话题',
+    temporal: 'stable',
+    why: '测试观察',
+    evidence: [{ kind: 'chat', at: new Date().toISOString(), ref: 'logs/heartbeat.jsonl#t1' }],
+  }], { runId: 'b8c-s2-gq', policy, now: Date.now(), schema });
+  assert.equal(outcome.applied.length, 1, 'boundary 条目必须真写进画像');
+  // 风格提示走上一跳 exclude 记忆（本跳窗口不是 idle）：sharp → 「轻一点」。
+  writeBeatState(guard, workspace(), { lastExclude: [{ id: 's1', why: 'sharp' }] });
+
+  const { decisionPrompts } = await runBeat('{"seed_ids":["s1"]}');
+  assert.ok(decisionPrompts.length >= 1, '决策轮必须真跑过');
+  const prompt = decisionPrompts[0]!;
+  assert.match(prompt, /^## 他的沟通边界\(只用于排除本轮候选,不写入正文\)$/m);
+  assert.match(prompt, /^- 不喜欢聊股票话题$/m);
+  assert.match(prompt, /^## 风格提示$/m);
+  assert.match(prompt, /^轻一点$/m);
+});
+
+test('(gq2) 画像里没有 avoid 条目时，提示词整节不含沟通边界', async () => {
+  // 反向断言：空边界时这两节（尤其边界节）必须整节消失，连标题都不出现。
+  const { decisionPrompts } = await runBeat('{"seed_ids":["s1"]}');
+  assert.ok(decisionPrompts.length >= 1, '决策轮必须真跑过');
+  const prompt = decisionPrompts[0]!;
+  assert.equal(prompt.includes('## 他的沟通边界'), false);
+  // 候选段照旧在，证明读到的是同一份真提示词，而不是空串/别的东西。
+  assert.match(prompt, /^## 素材池候选\(id: 内容\)$/m);
+});
+
+test('(g-idle) 窗口判闲时 styleHint 走 idle 兜底并真的进提示词', async () => {
+  // R1（G-Q2）：上一跳没有 exclude（claims 为空），窗口分类为 idle——提示词只能
+  // 来自 deriveStyleHint 的 idle 兜底分支。改坏 expression.ts 的
+  // `idle: decision.window.cls === 'idle'` 这一支，本用例必须红。
+  const { decisionPrompts } = await runBeat('{"seed_ids":["s1"]}', undefined, { screenProcess: 'explorer' });
+  assert.ok(decisionPrompts.length >= 1, '决策轮必须真跑过');
+  const prompt = decisionPrompts[0]!;
+  assert.match(prompt, /^## 风格提示$/m);
+  assert.match(prompt, /^他这会儿闲，可以多说两句$/m);
+});
+
+test('(g-idle2) 窗口 unknown 且无上一跳 exclude 时不出风格提示', async () => {
+  // 反向：同样的造数但不放 screen.json→窗口 unknown、claims 为空→
+  // styleHint 为 null，整节（连标题）都不该出现。
+  const { decisionPrompts } = await runBeat('{"seed_ids":["s1"]}');
+  assert.ok(decisionPrompts.length >= 1, '决策轮必须真跑过');
+  const prompt = decisionPrompts[0]!;
+  assert.equal(prompt.includes('## 风格提示'), false);
+  assert.equal(prompt.includes('他这会儿闲，可以多说两句'), false);
+  assert.match(prompt, /^## 素材池候选\(id: 内容\)$/m);
 });
