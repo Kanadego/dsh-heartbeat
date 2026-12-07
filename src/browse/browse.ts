@@ -22,6 +22,15 @@ import { inHhMmWindow, localDayKey, minutesOfDay } from '../core/time-window.js'
 import { loadJson, saveJson } from '../vault/vault.js';
 import { activeSeeds, loadPool, normalizeCategory, seedsFilePath } from '../seeds/pool.js';
 import { loadPreference, preferenceFilePath, preferenceWeight, type PrefState } from './preference.js';
+import { loadProfile, profileFilePath } from '../profile/store.js';
+import { loadProjectsState } from '../profile/projects.js';
+import type { ProfileDoc } from '../profile/types.js';
+import {
+  PROJECT_PICK_P,
+  chooseProject,
+  projectCandidates,
+  type ProjectCandidateResult,
+} from './project-focus.js';
 
 export interface InterestsConfig {
   interests?: string[];
@@ -116,6 +125,11 @@ export interface WanderAdvice {
   /** H-69: per-focus seed cap (`max_seeds_per_focus`, defaulting to
    *  `policy.browse.maxSeedsPerVisit`). The registration loop reads this. */
   maxSeeds?: number;
+  /** v2.5 批次6: which candidate source produced this advice. Absent on the
+   *  skip paths (window / daily-sessions / min-interval / no-focus). */
+  branch?: 'project' | 'interest';
+  /** v2.5 批次6: projects-state id when `branch === 'project'`. */
+  projectId?: string;
 }
 
 export interface WanderSchedule {
@@ -199,12 +213,56 @@ export function pickFocus(
   return pool[0]!;
 }
 
+/**
+ * v2.5 批次6: project candidates are read-only derivation on top of the
+ * projects projection + profile doc. Any read failure (corrupt projects state,
+ * unreadable profile) degrades silently to the interest path — never throw,
+ * never turn into `skipped`.
+ */
+function loadProjectPlan(
+  guard: PathGuard,
+  paths: WorkspacePaths,
+  now: Date,
+): ProjectCandidateResult | null {
+  try {
+    const loaded = loadProjectsState(guard, paths.dataDir);
+    if (!loaded.ok) return null;
+    const profile: ProfileDoc = loadProfile(guard, profileFilePath(paths.dataDir));
+    return projectCandidates(loaded.state, profile, now.getTime(), guard, paths.dataDir);
+  } catch {
+    return null;
+  }
+}
+
+/** Effective-age pick -> project-branch advice; null when the branch cannot run. */
+function projectWanderAdvice(
+  plan: ProjectCandidateResult,
+  now: number,
+  maxSeeds: number,
+): WanderAdvice | null {
+  if (plan.daily.exhausted) return null;
+  const pick = chooseProject(plan.candidates, now);
+  if (!pick) return null;
+  const focus = pick.keywords[0];
+  if (!focus) return null;
+  return {
+    focus,
+    query: `${pick.keywords.join(' ')} 最新进展`,
+    skipped: null,
+    candidates: [focus],
+    maxSeeds,
+    branch: 'project',
+    projectId: pick.id,
+  };
+}
+
 /** Adjudicate: windows + min interval + focus cooldown -> advice | skipped. */
 export function adviseWander(
   guard: PathGuard,
   paths: WorkspacePaths,
   policy: Policy,
   now = new Date(),
+  rng: () => number = Math.random,
 ): WanderAdvice {
   const state = loadState(guard, paths);
   const interests = loadInterests(paths);
@@ -225,6 +283,10 @@ export function adviseWander(
   if (now.getTime() - state.wander.last_wander_at < minGap) {
     return { focus: null, query: null, skipped: 'min-interval', ...budget };
   }
+  // v2.5 批次6: the second candidate source. Read before the interest pick so
+  // the project quota/candidates are adjudicated on the same `now`. `null`
+  // means "unavailable" and the flow silently stays on the interest path.
+  const plan = loadProjectPlan(guard, paths, now);
   // H-69: `focus_per_session` candidates, drawn without replacement so one
   // session never offers the same focus twice.
   const pref = loadPreference(guard, preferenceFilePath(paths.dataDir));
@@ -237,11 +299,29 @@ export function adviseWander(
     if (!picked) break;
     candidates.push(picked);
   }
-  if (candidates.length === 0) return { focus: null, query: null, skipped: 'no-focus', ...budget };
+  if (candidates.length === 0) {
+    // Every interest is cooling down: no dice, the project source may backfill.
+    const backfill = plan ? projectWanderAdvice(plan, now.getTime(), sched.maxSeedsPerFocus) : null;
+    if (backfill) return backfill;
+    return { focus: null, query: null, skipped: 'no-focus', ...budget };
+  }
+  // One roll per decision, and only when the project branch is actually able to
+  // run (candidates + daily quota); a blocked branch must not burn randomness.
+  if (plan && plan.candidates.length > 0 && !plan.daily.exhausted && rng() < PROJECT_PICK_P) {
+    const project = projectWanderAdvice(plan, now.getTime(), sched.maxSeedsPerFocus);
+    if (project) return project;
+  }
   // 低优先级 review (2026-10-17): the year in the query was hardcoded to 2026,
   // which silently ages the search results as the calendar moves on.
   const year = now.getFullYear();
-  return { focus: candidates[0]!, query: `${candidates[0]!} ${year} 最新`, skipped: null, candidates, ...budget };
+  return {
+    focus: candidates[0]!,
+    query: `${candidates[0]!} ${year} 最新`,
+    skipped: null,
+    candidates,
+    ...budget,
+    branch: 'interest',
+  };
 }
 
 /**
