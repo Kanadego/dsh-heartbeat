@@ -525,8 +525,21 @@ export function buildRuminationPrompt(input: {
   candidates: string; // "id: text" lines (top N)
   max?: number;
   screen?: { vision: string; windows: string[] };
+  /** 8b/s1（可选）：他的沟通边界短句（≤5 条）。空数组/未传 → 整节不出现。 */
+  boundary?: string[];
+  /** 8b/s1（可选）：上一跳 exclude 派生的一句风格提示。null/空白 → 整节不出现。 */
+  styleHint?: string | null;
 }): string {
   const max = input.max ?? 3;
+  // 8b/s1: 两条新参数都是「有才出现」的节——空/未传时整节不存在（连标题都不出）。
+  // 默认输出与 8b 之前**唯一**的差异是 JSON 段那行常驻的 exclude 说明（见下）。
+  // 空白条目当没有（不输出「- 」空壳行）。
+  const boundary = Array.isArray(input.boundary)
+    ? input.boundary.filter((line) => typeof line === 'string' && line.trim().length > 0)
+    : [];
+  const styleHint = typeof input.styleHint === 'string' && input.styleHint.trim().length > 0
+    ? input.styleHint.trim()
+    : null;
   const lines = [
     '这是心跳轮次的反刍备料环节:从候选素材里挑(最多 ' + max + ' 条),选出最想说的几条。',
     '素材只从下面给的候选里挑,不要自己编;没合适的就少挑,甚至可以不挑。',
@@ -534,12 +547,29 @@ export function buildRuminationPrompt(input: {
     '- 有想递的:{"seed_ids":["s1","s2"],"doing":"他此刻在干什么(一句话)"}',
     '- 一条都不合适:{"seed_ids":[],"doing":"他此刻在干什么(一句话)"}',
     '- seed_ids = 对应的素材 id。',
+    // exclude 说明（8b/s1）**常驻**：它属于决策 JSON 契约的一部分，与有没有长期
+    // 边界无关——repeat / sharp / flat 只看本轮候选，没有边界也该能给。所以
+    // 默认提示与 8b 之前的唯一差异就是这一行（测试逐行钉住，而不是要求全等）。
+    '- 可选 exclude(没有就不给这个字段):[{"id":"s1","why":"offTopic"}],表示「这条本轮不递」;只用于排除本轮候选、不删素材池;why 只能是 offTopic|repeat|sharp|flat 之一。',
+  ];
+  lines.push(
     '',
     '## 此刻处境', input.digestTact,
     '## 画像话题', input.digestTopic,
     '## 账本待跟进', input.staleLedger || '(空)',
-    '## 素材池候选(id: 内容)', input.candidates || '(空)',
-  ];
+  );
+  // 8b/s1: 边界节在候选节之前（候选还在后面，模型先读约束再挑）。
+  if (boundary.length > 0) {
+    lines.push(
+      '## 他的沟通边界(只用于排除本轮候选,不写入正文)',
+      boundary.map((line) => '- ' + line).join('\n'),
+    );
+  }
+  // 8b/s1: 风格提示紧随边界之后、候选之前；没有就整节不存在（也不留空行）。
+  if (styleHint !== null) {
+    lines.push('## 风格提示', styleHint);
+  }
+  lines.push('## 素材池候选(id: 内容)', input.candidates || '(空)');
   if (input.screen) {
     lines.push(
       // spec ②: untrusted-data discipline applies to the picture too.

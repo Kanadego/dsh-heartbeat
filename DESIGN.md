@@ -59,6 +59,7 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 | `src/index.ts`                                                       | Cordis 入口：配置、工作区、预设、工具、RPC、状态栏、B 站源与主循环装配 |
 | `src/core/orchestrator.ts`                                           | 单跳生命周期、引擎室旋转、观察/闲逛/周报/表达/投递编排                 |
 | `src/core/material.ts`                                               | 候选组装、素材包、事实沉默判定、报账对账与反刍提示词                   |
+| `src/core/decision-filter.ts`                                        | 决策轮 `exclude` 声明解析、候选过滤与风格提示派生                      |
 | `src/core/session-gate.ts`、`bindings.ts` | 会话健康判定、观察/投递绑定、自动摘绑 |
 | `src/core/focus-store.ts`、`archived-sessions.ts`、`data-relocate.ts` | 专注状态、归档集合解析、旧数据搬迁 |
 | `src/core/paths.ts`、`path-guard.ts`、`atomic-fs.ts`、`file-lock.ts` | 数据目录、路径沙箱、原子写、跨进程锁与安全删除 |
@@ -71,7 +72,7 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 | `src/sources/bilibili.ts` | B 站历史源 |
 | `src/screen/screenpulse.ts`、`vision.ts` | 桌面采集、加密截图与读图路由 |
 | `src/env/envpulse.ts` | 环境与 presence 脉冲 |
-| `src/profile/store.ts`、`commit.ts`、`consolidate.ts`、`person-tool.ts`、`snapshot.ts`、`inbox.ts`、`digest.ts`、`types.ts`、`schema.ts` | 四分区画像、收件箱、整合、工具、快照与恢复 |
+| `src/profile/store.ts`、`commit.ts`、`consolidate.ts`、`person-tool.ts`、`snapshot.ts`、`inbox.ts`、`digest.ts`、`types.ts`、`schema.ts`、`comm-boundary.ts` | 四分区画像、收件箱、整合、工具、快照与恢复、沟通边界派生 |
 | `src/notepad/store.ts`、`tool.ts` | 单格加密便签与工具 |
 | `src/ledger/ledger.ts`、`archive.ts`、`tool.ts` | 账本、错题本、归档与工具 |
 | `src/excerpt/excerpt.ts`、`tool.ts` | 明文摘抄本与工具 |
@@ -93,7 +94,7 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 | 相对路径 | 加密层级 | 责任模块 | 用途 |
 | --- | --- | --- | --- |
 | `vault.key` | 平台保护 | `src/vault/vault.ts` | 32 字节主密钥；Windows 为 DPAPI 容器，Linux/macOS 为 `0600` 文件 |
-| `gate.json` | KHBV2 | `src/core/orchestrator.ts` | 引擎室 sessionId 与运行时状态 |
+| `gate.json` | KHBV2 | `src/core/orchestrator/home/beat-state.ts`（`orchestrator.ts` 只做 re-export） | 引擎室 sessionId、运行时状态与最近一次排除声明 `lastExclude`（≤8 条） |
 | `sent.json` | KHBV2 | `src/gate/gate.ts` | 今日表达记录，门禁计数与冷却依据 |
 | `focus.json` | 明文 | `src/core/focus-store.ts` | 专注模式 `{until,minutes,since,via}` |
 | `cursors.json` | 明文 | `src/core/orchestrator.ts` | 各观察会话已消费到的事件 seq 游标 |
@@ -161,7 +162,7 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 | 采集           | 截屏、读取窗口与环境、增量观察会话                         | 阶段超时为 5 分钟                        |
 | 自主闲逛       | 在允许窗口内搜索并写入素材                                 | 受次数、间隔和焦点冷却限制               |
 | 补货闲逛       | 话题不足时绕过部分窗口限制补货                             | 仍保留焦点冷却                           |
-| 表达与投递     | 过闸门、组装候选、按需看图、决策、投递、报账与记账         | 无候选或门禁拒绝时沉默                   |
+| 表达与投递     | 过闸门、组装候选、按需看图、决策（含沟通边界排除）、投递、报账与记账 | 无候选或门禁拒绝时沉默                   |
 | 收尾           | 正常路径写状态卡；取消与未捕获错误只记审计，不保证更新状态卡 | — |
 
 ### 3.2 关键子系统约定
@@ -171,6 +172,18 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 素材池同时考虑活跃素材和最近 30 天的归档，归档上限由 `DEDUP_ARCHIVE_MAX` 控制为 50 条。去重分三层：完全一致、归一化后一致、文本相似度足够高；相似度阈值由 `SEED_SIMILARITY_THRESHOLD` 控制为 0.85，实际判重条件为 `similarity > 0.85`。归一化后不足 `DEDUP_SIMILAR_MIN_CHARS`（12 字）的短文本跳过相似度判断，避免标题误撞。
 
 普通入池路径会按来源 `SEED_SOURCE_CAPS`、类目 `SEED_CATEGORY_CAPS` 和全局 `seeds.maxActive` 依次裁剪。B 站来源最多 6 条，单次投递包通常最多带 2 条；非 B 站话题不足时可超过该软上限。同话题素材可以合并，`noMerge` 可豁免。素材使用次数、过期天数和低活跃天数也会影响退役，原因包括已消费、过期、冷板凳、池满、来源超限和已完成。当前 `seeds.restore` 只检查类目与全局上限，不检查来源配额。
+
+#### 沟通边界、候选排除与风格提示
+
+候选筛选在决策轮（反刍备料）内联完成，不新增模型调用。反刍提示词里附一段「他的沟通边界（只作排除用）」：取自画像 comm 分区中稳定（`temporal=stable`）、有效（未失效、未被 `supersededBy` 顶替）的明确负面偏好，最多 `COMM_BOUNDARY_MAX_ITEMS`（5）条、每条 ≤ `COMM_BOUNDARY_MAX_CHARS`（60）码点（含省略号，按码点截断，不劈开代理对）。派生口径是「约定优先 + 正则兜底」：`subTopic=avoid` 直接认，否则正文必须同时命中回避标记、话题对象词，且不含行为指令语境词；宁缺毋滥，读盘或解析异常一律 fail-open 返回空数组（`src/profile/comm-boundary.ts`）。
+
+决策 JSON 在既有的 `{seed_ids, doing}` 之外多一个可选字段 `exclude: [{id, why}]`，`why` 只接受 `offTopic` / `repeat` / `sharp` / `flat` 四个固定枚举码，含义都是「本轮不递」。`src/core/decision-filter.ts` 负责解析与过滤：id 去空白后必须是非空字符串，未知码只作废该条、重复 id 只留第一条；模型没给、字段格式不对、或 id 不属于本轮候选，一律等于没筛（fail-open），不抛错、不补默认码。过滤只作用本轮候选副本，素材池记录、去重与生命周期都不变；剔空后按既有 `silent` 收尾（`reason=no material`，与素材池为空的 `no candidates` 区分），不投递、不计表达额度、不触发不透明重试。
+
+风格提示最多一行、≤ `STYLE_HINT_MAX_CHARS`（15）码点，按固定文案逐级取第一个命中：idle「他这会儿闲，可以多说两句」→ sharp「轻一点」→ flat「说点有分量的」→ repeat「换个角度」→ offTopic「换个话题」。它只进决策轮，不进投递包、不进陪伴会话；没有提示时完全不输出该行，人格仍优先于提示。
+
+排除声明同时落进 `gate.json` 的可选字段 `lastExclude`（`{id, why}` 数组，`why` 必须是合法码、最多 8 条，每跳无条件覆盖），供下一跳派生风格提示；它只表示「那一轮不递」，不删素材池，也不在下一跳继续剔除候选。本轮 `{id, why}` 就缓存在这里（`id` 与 `why` 都保留），但它不进审计日志、不写正文，也不落任何画像原文——审计只记条数与原因计数。
+
+落地时序：纯函数层（`src/profile/comm-boundary.ts`、`src/core/decision-filter.ts`）随 commit `cb6df78` 已合入；提示词接线、`decision_exclude` 审计事件与 `gate.json` 的 `lastExclude` 落盘随批次 8 接线单落地，该单合入前 HEAD 上这几条只存在于纯函数层。
 
 #### 五个陪伴 Agent 工具
 
@@ -403,6 +416,8 @@ B 站源独立于心跳主循环，由 `BILI_FETCH_INTERVAL_MS` 控制为每两�
 | `REFILL_TOPIC_THRESHOLD` / `REFILL_MAX_PER_DAY` | `4` / `2` | `src/browse/browse.ts` | 补货触发与日上限 |
 | `WEEKLY_INTERVAL_MS` | `604_800_000` | `src/weekly/report.ts` | 周报锚点间隔 |
 | `MAX_CHAT_SEEDS_PER_RUN` | `3` | `src/profile/consolidate.ts` | 单轮聊天种子上限 |
+| `COMM_BOUNDARY_MAX_ITEMS` / `COMM_BOUNDARY_MAX_CHARS` | `5` / `60` | `src/profile/comm-boundary.ts` | 沟通边界条数与单条码点上限 |
+| `STYLE_HINT_MAX_CHARS` | `15` | `src/core/decision-filter.ts` | 风格提示单行码点上限 |
 
 `TURN_TIMEOUT_MS` 虽有声明但当前未被引用；引擎室回合实际走 `IDLE_WAIT_TIMEOUT_MS`，表达回合走 `EXPRESSION_IDLE_WAIT_MS`。
 
@@ -500,7 +515,9 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 
 失败型回合不会进入 `silent`，而是进入 `spoke_failed`。常见原因包括目标回合被阻断、失败、中止、达到 token 上限、分叉、回合结束状态未知，以及非中文输出被丢弃。
 
-决策轮输出若呈工具调用标记形状（无左花括号，且含全角竖线或 `parameter name=`），单独记 `decision_markup`，按延后/沉默处理，不记 `spoke_failed`，也不计入周报普通 `silent` 计数；审计只保留输出长度与两个形态标志，不记录正文或参数值。
+决策轮输出若呈工具调用标记形状（无左花括号，且含全角竖线或 `parameter name=`），单独记 `decision_markup`，按延后/沉默处理，不记 `spoke_failed`，也不计入周报普通 `silent` 计数；审计只保留输出长度与两个形态标志，不记录正文、参数值或任何画像原文。
+
+决策轮给出 `exclude` 时另记 `decision_exclude`：`dropped` 是本轮剔除的候选条数，`why` 是原因码到条数的计数，`invalid` 仅在存在 id 越权（不在本轮候选里）被丢弃的条目时写入（为 0 时该字段不出现）；不记录素材 id 列表、正文或任何画像原文。剔除后候选为空时按既有 `silent` 收尾（`reason=no material`），与素材池为空时的 `no candidates` 区分，不投递也不计表达额度。
 
 #### C. 投递、报账与陪伴会话
 
@@ -524,6 +541,7 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 | `conclude_silent_requested` / `conclude_silent_failed`                     | 静默收尾请求结果                 |
 | `decision_deferred`                                                        | 决策轮超时                       |
 | `decision_markup`                                                          | 决策轮输出工具调用标记，延后处理 |
+| `decision_exclude`                                                         | 决策轮排除本轮候选，只记条数与原因 |
 | `expression_dropped` / `expression_dropped_streak`                         | 素材丢弃与连续告警               |
 | `idle_fallback`                                                            | 空包走画像话题兜底               |
 | `notepad_blocked` / `notepad_dropped`                                      | 心事匣越权拒绝 / 旧便签丢弃      |
@@ -647,6 +665,7 @@ grep -E '"event":"(silent|spoke|spoke_failed|spoke_deferred)"' ~/.dsh/heartbeat-
 | `conclude_silent_requested` / `conclude_silent_failed` | `deliveryId`、`reason`、`error?` | 确认静默收尾请求 |
 | `decision_deferred` | `reason` | 定位决策轮超时 |
 | `decision_markup` | `length`、`flags.uff5c`、`flags.paramName` | 识别工具调用标记形状，不记录正文 |
+| `decision_exclude` | `dropped`、`why`，以及仅在 id 越权时出现的 `invalid` | 确认本轮剔除条数与原因分布；不记 id 列表、正文或任何画像原文 |
 | `expression_dropped` / `expression_dropped_streak` | `why`、`requested?`、`consecutive` | 定位素材丢弃 |
 | `notepad_blocked` | `sessionId` | 确认心事匣越权 |
 | `notepad_dropped` | `beatNo` | 确认旧便签丢弃 |

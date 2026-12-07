@@ -11,7 +11,7 @@
 
 import type { AgentCancelCause, BeatContext } from './types.js';
 import { throwIfAborted } from './abort.js';
-import { noteBeat } from './home/beat-state.js';
+import { noteBeat, readLastExclude, writeBeatState } from './home/beat-state.js';
 import { deliverPackage } from './delivery.js';
 import { agentTurn, nativeVisionTurn, IDLE_WAIT_TIMEOUT_MS } from './turn.js';
 import { assembleCandidates, buildRuminationPrompt, type MaterialInput } from '../material.js';
@@ -23,6 +23,8 @@ import { loadProfile, profileFilePath } from '../../profile/store.js';
 import { readScreenJson } from '../../screen/screenpulse.js';
 import { activeSeeds, loadPool, seedsFilePath } from '../../seeds/pool.js';
 import { appendAuditLine } from '../audit-log.js';
+import { buildCommBoundary } from '../../profile/comm-boundary.js';
+import { deriveStyleHint, filterCandidates, parseExcludeClaims, type ExcludeClaim } from '../decision-filter.js';
 
 /** Tool-call markup leaked into assistant text is a deferred decision turn,
  * not a delivery failure. Any left brace vetoes the heuristic so malformed or
@@ -161,6 +163,19 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   // 从素材池候选里挑 ≤3 条；D23 已简化（2026-11-08，账本 #7f7603）：JSON 只剩
   // {seed_ids,doing}；「此刻说不说、说哪条」移给 ⑤b 的投递会话。
   // 素材只从 activeSeeds 候选里挑，不从归档区捞。
+  // 8b/s1: 决策轮前算两样**只进提示词**的东西——
+  //   boundary：他的沟通边界（comm 分区派生，纯只读、内建 fail-open）；
+  //   styleHint：上一跳 exclude 派生的一句 ≤15 码点提示（没有就是 null）。
+  // 两者都只是建议，不参与闸门判定；任何异常一律当「没有」（fail-open）。
+  let boundary: string[] = [];
+  let styleHint: string | null = null;
+  try {
+    boundary = buildCommBoundary(guard, paths);
+    styleHint = deriveStyleHint({ claims: readLastExclude(guard, paths), idle: decision.window.cls === 'idle' });
+  } catch {
+    boundary = [];
+    styleHint = null;
+  }
   const ruminationPrompt = buildRuminationPrompt({
     digestTact: digest.tact,
     digestTopic: digest.topic,
@@ -168,6 +183,9 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
     candidates: seedsTop,
     max: 3,
     ...(screen ? { screen } : {}),
+    // 条件展开（而不是传 undefined）：老路径的字节流必须与 8b 之前完全一致。
+    ...(boundary.length > 0 ? { boundary } : {}),
+    ...(styleHint !== null ? { styleHint } : {}),
   });
   const raw = await (async () => {
     try {
@@ -195,7 +213,7 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
     }
   })();
   if (raw === null) return;
-  let parsed: { seed_ids?: string[]; doing?: string };
+  let parsed: { seed_ids?: string[]; doing?: string; exclude?: unknown };
   try {
     parsed = parseJsonBlock(raw) as typeof parsed;
   } catch (e) {
@@ -221,25 +239,73 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
     noteBeat('spoke_failed', { reason: 'unparseable decision output' });
     return;
   }
+  // 8b/s1: 排除声明。模型可以在同一个 JSON 里给可选 exclude:[{id,why}]，代码只做
+  // 三件事——① 只认 id 在本轮 offered 里的（越权 id 只计数、绝不按 id 删素材）；
+  // ② 用 kept 副本继续往下映射，parsed.seed_ids 里指向被排除 id 的一并剔除；
+  // ③ 无论有没有 claims 都把本轮 claims 写回 beat-state（没给就写空数组，清掉
+  // 上一跳的旧提示，免得风格提示跨跳漂移）。
+  // 这一段整体 fail-open：解析/过滤任何异常都当「没筛」，绝不让本跳因此沉默或报错。
+  let kept = offered;
+  let claims: ExcludeClaim[] = [];
+  const excludedIds = new Set<string>();
+  try {
+    const proposed = parseExcludeClaims(parsed.exclude);
+    const offeredIds = new Set(offered.map((s) => s.id));
+    const accepted = proposed.filter((c) => offeredIds.has(c.id));
+    const filtered = filterCandidates(offered, accepted);
+    kept = filtered.kept;
+    for (const gone of filtered.dropped) excludedIds.add(gone.id);
+    // 审计只记计数与原因码：绝不写素材 id 列表，也绝不写正文。
+    const why: Record<string, number> = {};
+    for (const c of accepted) {
+      if (excludedIds.has(c.id)) why[c.why] = (why[c.why] ?? 0) + 1;
+    }
+    const invalid = proposed.length - accepted.length;
+    if (filtered.dropped.length > 0 || invalid > 0) {
+      appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
+        event: 'decision_exclude',
+        dropped: filtered.dropped.length,
+        why,
+        ...(invalid > 0 ? { invalid } : {}),
+      });
+    }
+    claims = accepted;
+  } catch {
+    kept = offered;
+    claims = [];
+    excludedIds.clear();
+  }
+  // 跨跳记忆：写的是本轮**校验后**的那份；写盘失败不影响本跳（fail-open）。
+  try {
+    writeBeatState(guard, paths, { lastExclude: claims });
+  } catch { /* fail-open: 下一跳最多少一句风格提示 */ }
+
   // 一条素材都不合适 → 本轮不投递。
   // H-04 / 拍板（2026-10-07）：⑤a 只备料，「此刻说不说、说哪条」由 ⑤b 的投递
   // 会话决定 —— 决策轮返回的 `speak:false` 不再否决整包素材（旧行为与 2026-09-16
   // 改版的设计意图正相反）。只有 seed_ids 缺失或为空才是"这轮真的没有可递的东西"。
   // 事件同时从 `silent` 拆出来：主动沉默与"素材被丢掉"必须分得开，否则周报上的
   // 沉默次数会把前者算成后者。
-  if (!Array.isArray(parsed.seed_ids) || parsed.seed_ids.length === 0) {
-    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
-      event: 'expression_dropped',
-      why: 'no seed_ids from the decision turn',
-    });
-    noteDroppedStreak(paths.logsDir + '/heartbeat.jsonl', 'no seed_ids from the decision turn');
+  // 排除声明优先于模型提名：seed_ids 里指向被排除 id 的一并剔除。
+  const requestedIds = Array.isArray(parsed.seed_ids)
+    ? parsed.seed_ids.filter((id): id is string => typeof id === 'string')
+    : [];
+  const seedIds = requestedIds.filter((id) => !excludedIds.has(id));
+  if (kept.length === 0 || seedIds.length === 0) {
+    // kept 空了（候选整包被排除），或剔除后一条不剩 → 既有 no-material / silent
+    // 收尾；why 与「模型自己没挑」分开记，周报才分得清是被边界筛空还是没挑。
+    const why = kept.length === 0 || requestedIds.length > 0
+      ? 'all candidates excluded'
+      : 'no seed_ids from the decision turn';
+    appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'expression_dropped', why });
+    noteDroppedStreak(paths.logsDir + '/heartbeat.jsonl', why);
     noteBeat('silent', { reason: 'no material' });
     return;
   }
   // 素材 = seed_ids 映射回 activeSeeds（压缩过的 text 在此包就是给目标会话看的一条）。
   const materials: MaterialInput[] = [];
-  for (const s of offered) {
-    if (parsed.seed_ids.includes(s.id)) {
+  for (const s of kept) {
+    if (seedIds.includes(s.id)) {
       materials.push({ id: s.id, text: s.text, used: s.used });
       if (materials.length >= 3) break;
     }
@@ -249,7 +315,7 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
     appendAuditLine(paths.logsDir + '/heartbeat.jsonl', {
       event: 'expression_dropped',
       why: 'seed_ids matched no active material',
-      requested: parsed.seed_ids,
+      requested: seedIds,
     });
     noteDroppedStreak(paths.logsDir + '/heartbeat.jsonl', 'seed_ids matched no active material');
     noteBeat('silent', { reason: 'seed_ids matched no active material' });
@@ -258,7 +324,7 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   // ⑤b 表达轮：投递目标会话出声 + 归账 + 留痕（v1.6.3 抽出 deliverPackage，素材池与画像兜底共用）。
   droppedStreak = 0; // H-04: a package made it out — the warning streak resets.
   return deliverPackage(bc, materials, {
-    seedIds: parsed.seed_ids ?? [],
+    seedIds,
     doing: (typeof parsed.doing === 'string' && parsed.doing.trim() && screen)
       ? parsed.doing.trim().slice(0, 80)
       : undefined,
