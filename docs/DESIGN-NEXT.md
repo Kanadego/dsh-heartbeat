@@ -1,6 +1,6 @@
 # dsh-heartbeat v2.5 设计草案（原 v3 草案）
 
-> 状态：设计已冻结（2026-12-05）。批次 1–7 已落地，批次 8 的纯函数层（`src/profile/comm-boundary.ts`、`src/core/decision-filter.ts`）已随 `cb6df78` 合入，接线（提示词、审计、`gate.json`）随接线单在途，批次 9（集成、迁移与发布验收）待开工。  
+> 状态：设计已冻结（2026-12-05）。批次 1–8 已落地（其中批次 3 第 5 项 timer 唯一 owner、批次 4 第 3 项 ledger-done 提示、第 6 项项目状态文件锁与 fsync 仍有缺口，单独立项），批次 0/2 的过程证据已落库到 `docs/notes/`，批次 9（集成、迁移与发布验收）待开工。  
 > 版本：2.5（不叫 3.0，一口气发一版）。  
 > 基线：v2.4.0，commit a79a9ae（2026-12-03）。工作区另有未跟踪的 v2.4.1 计划和 issue #14 回复草稿，本稿不覆盖它们。  
 > 目的：定义产品语义、架构方向、兼容与验收边界，再细化施工拆分。
@@ -167,28 +167,32 @@ src/core/orchestrator.ts 保留单跳总顺序、阶段协调、单飞锁/取消
 
 ### 批次 0：基线核对与施工准备
 
-- [ ] 核对 HEAD、工作区已有改动、v2.4.0 基线、issue #14 计划与本稿决议；保留用户未提交文件，不覆盖、不清理。
-- [ ] 跑完整基线：npm run typecheck、npm run build、npm run check:client、npm run check:panel、npm test；记录既有失败/flake，与后续回归区分。
-- [ ] 对照源码复核 orchestrator 拆分候选、profile journal 折叠/快照、Vault、迁移/焚毁和面板 RPC 实际实现；整理目标文件清单与依赖图。
-- [ ] 将实现阶段尚需决定的 UI 交互、视觉关闭开关等列成施工注记，不在本批提前实现。
+- [x] 核对 HEAD、工作区已有改动、v2.4.0 基线、issue #14 计划与本稿决议；保留用户未提交文件，不覆盖、不清理。
+- [x] 跑完整基线：npm run typecheck、npm run build、npm run check:client、npm run check:panel、npm test；记录既有失败/flake，与后续回归区分。
+- [x] 对照源码复核 orchestrator 拆分候选、profile journal 折叠/快照、Vault、迁移/焚毁和面板 RPC 实际实现；整理目标文件清单与依赖图。
+- [x] 将实现阶段尚需决定的 UI 交互、视觉关闭开关等列成施工注记，不在本批提前实现。
+
+> 过程证据：docs/notes/batch0-source-map.md（源清单、基线数据、施工注记）。
 
 **验收：** 基线可复现；已有失败有记录；源码与已冻结设计的冲突已列出并先行裁决。
 
 ### 批次 1：issue #14 markup 误分类
 
-- [ ] 按符号重新定位决策 JSON 解析失败分支，不依赖旧行号。
-- [ ] 实现判据：输出不含左花括号，且包含 U+FF5C 或 parameter name=；不尝试恢复/提取参数。
-- [ ] 命中时记录 decision_markup，只包含输出长度、形态 flags、脱敏类别/解析错误；记录 silent/deferred，不改素材、闸门计数、LastBeat 四值、周报口径。
-- [ ] 增加测试：报告形状、普通无 JSON 文本、含花括号的坏 JSON、合法 JSON；验证原文不入审计、素材/gate 不变。
-- [ ] 更新 DESIGN.md 事件字典及决策说明；发布时再更新 changelog，不替用户发 issue 回复。
+- [x] 按符号重新定位决策 JSON 解析失败分支，不依赖旧行号。
+- [x] 实现判据：输出不含左花括号，且包含 U+FF5C 或 parameter name=；不尝试恢复/提取参数。
+- [x] 命中时记录 decision_markup，只包含输出长度、形态 flags、脱敏类别/解析错误；记录 silent/deferred，不改素材、闸门计数、LastBeat 四值、周报口径。
+- [x] 增加测试：报告形状、普通无 JSON 文本、含花括号的坏 JSON、合法 JSON；验证原文不入审计、素材/gate 不变。
+- [x] 更新 DESIGN.md 事件字典及决策说明；发布时再更新 changelog，不替用户发 issue 回复。
 
 **验收：** 新旧路径回归测试通过；审计不含正文；client.js 不改；单独提交、可独立回退。
 
 ### 批次 2：编排器拆分护栏
 
-- [ ] 列出 beat 阶段顺序、短路、取消、异常、重试、旋转、单飞/watchdog 与副作用时点。
-- [ ] 为关键契约补测试：focus/token-saver 短路、旋转拍不表达、成功投递后才 confirmSend、失败投递不消耗额度、观察游标只推进已处理内容。
-- [ ] 标出 orchestrator 全局状态、文件 I/O、审计、agent/session 生命周期的唯一 owner 和候选模块依赖。
+- [x] 列出 beat 阶段顺序、短路、取消、异常、重试、旋转、单飞/watchdog 与副作用时点。
+- [x] 为关键契约补测试：focus/token-saver 短路、旋转拍不表达、成功投递后才 confirmSend、失败投递不消耗额度、观察游标只推进已处理内容。
+- [x] 标出 orchestrator 全局状态、文件 I/O、审计、agent/session 生命周期的唯一 owner 和候选模块依赖。
+
+> 过程证据：docs/notes/batch2-contract-map.md（阶段契约与 owner 表）；护栏测试 tests/orchestrator-guardrails.test.ts（bbc700b / 5d67281）。
 
 **验收：** 只增加行为护栏、不改生产代码；护栏在重构开始前通过，已知 flake 单独记录。
 
@@ -196,22 +200,22 @@ src/core/orchestrator.ts 保留单跳总顺序、阶段协调、单飞锁/取消
 
 每个子批只移动职责/建立显式窄接口，不做新功能；每批相关测试、护栏和完整验证通过后独立提交。
 
-1. [ ] 运行时基础：agent turn、timeout/终态读取、engine-room 工具白名单、会话复用/轮转中低耦合部分。
-2. [ ] 观察：绑定会话门控、游标/事件读取、消息摘录与画像收件箱流程；隐私截断和游标语义不变。
-3. [ ] 闲逛：wander/refill 阶段和 prompt/结果入池边界；先保持静态兴趣算法不变。
-4. [ ] 表达投递：视觉调用、候选组装、决策解析、目标会话投递、报账与发送记账；硬闸门及副作用时序不变。
+1. [x] 运行时基础：agent turn、timeout/终态读取、engine-room 工具白名单、会话复用/轮转中低耦合部分。
+2. [x] 观察：绑定会话门控、游标/事件读取、消息摘录与画像收件箱流程；隐私截断和游标语义不变。
+3. [x] 闲逛：wander/refill 阶段和 prompt/结果入池边界；先保持静态兴趣算法不变。
+4. [x] 表达投递：视觉调用、候选组装、决策解析、目标会话投递、报账与发送记账；硬闸门及副作用时序不变。
 5. [ ] 维护/周报/调度：仅在依赖清晰时抽取，明确 timer、wake/retry、取消信号的唯一 owner。
-6. [ ] 每子批检查 import 环、共享可变状态和隐藏 I/O；阶段顺序仍只由 beat() 统筹。
+6. [x] 每子批检查 import 环、共享可变状态和隐藏 I/O；阶段顺序仍只由 beat() 统筹。
 
 **验收：** 不照搬候选文件名，按源码依赖定最终边界；无新增循环依赖；阶段顺序、短路与副作用行为等价。全部纯拆分完成、全量测试通过后才进功能批。
 
 ### 批次 4：进行中生命周期事件、journal 与投影
 
-- [ ] 定义 TOUCH/CLOSE/WAKE 事件和 projects-state.json schema：项目 ID、lastBySource、lastWanderedAt、关闭/唤醒状态、搜索时间戳、journal seq 水位；不复制画像正文。
-- [ ] TOUCH 只接受本轮授权 evidence refs 和有效 projects entry；chat/hand/ledger TTL 14 天，screen/browse TTL 7 天，助手/模型自产内容不续期，单轮最多 3 条，不设额外置信阈值。
+- [x] 定义 TOUCH/CLOSE/WAKE 事件和 projects-state.json schema：项目 ID、lastBySource、lastWanderedAt、关闭/唤醒状态、搜索时间戳、journal seq 水位；不复制画像正文。
+- [x] TOUCH 只接受本轮授权 evidence refs 和有效 projects entry；chat/hand/ledger TTL 默认 14 天（policy 可配 1–60），screen/browse TTL 7 天，助手/模型自产内容不续期，单轮最多 3 条，不设额外置信阈值。
 - [ ] activeUntil = max(各来源最近时间 + 对应 TTL)；过期只休眠；有效提及唤醒原 ID；结案只经面板/RPC 或陪伴会话工具，ledger-done 只提示。
-- [ ] TOUCH 与同轮画像操作写入同一 journal 事务；CLOSE/WAKE 也成为可回放权威事件。journal 成功后更新加密投影；投影写失败只审计、不阻塞心跳，由水位补齐。
-- [ ] 折叠 journal 时快照一并保存项目状态基线；重建顺序为最近基线再到其后事件。测试从头重放、落后/损坏投影、折叠、恢复/回滚、失败补齐、重复回放。
+- [x] TOUCH 与同轮画像操作写入同一 journal 事务；CLOSE/WAKE 也成为可回放权威事件。journal 成功后更新加密投影；投影写失败只审计、不阻塞心跳，由水位补齐。
+- [x] 折叠 journal 时快照一并保存项目状态基线；重建顺序为最近基线再到其后事件。测试从头重放、落后/损坏投影、折叠、恢复/回滚、失败补齐、重复回放。
 - [ ] 通过现有 PathGuard、原子写、锁及 Vault/KHBV2 实作；覆盖旧 profile/journal/snapshot/migration fixture，迁移导入、焚毁、恢复/回滚完整性。
 
 **验收：** 回放与快照基线一致；损坏投影可重建；旧数据无误结案/误休眠；伪造时间、未授权 evidence、非 projects ID 被拒；故障不阻断心跳。

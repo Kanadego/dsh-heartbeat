@@ -124,11 +124,15 @@ export function filterCandidates<T extends { id: string }>(
  * Derive one style hint line. null means "print no line at all" — never ''.
  *
  * Priority, first hit wins:
- *   1) idle === true  -> 他这会儿闲，可以多说两句  (busy/idle is a positive signal;
- *      it walks this path instead of exclude, so a log can never say "excluded
- *      because he is idle")
- *   2) sharp -> 轻一点   3) flat -> 说点有分量的
- *   4) repeat -> 换个角度  5) offTopic -> 换个话题  6) none -> null
+ *   1) sharp -> 轻一点   2) flat -> 说点有分量的
+ *   3) repeat -> 换个角度  4) offTopic -> 换个话题
+ *   5) otherwise idle === true -> 他这会儿闲，可以多说两句
+ *   6) none -> null
+ *
+ * The exclude-derived lines outrank idle on purpose: gate.ts:80 already returns
+ * SILENT when frontClass === 'busy', so the decision round is only ever reached
+ * on idle/unknown. Ranking idle first therefore suppressed every exclude line
+ * in practice. Idle stays a fallback, never a veto over a real claim.
  *
  * The result is capped at STYLE_HINT_MAX_CHARS codepoints (ellipsis included).
  */
@@ -136,23 +140,20 @@ export function deriveStyleHint(input: { claims: ExcludeClaim[]; idle?: boolean 
   try {
     const idle = input !== null && typeof input === 'object' && input.idle === true;
     let hint: string | null = null;
-    if (idle) {
-      hint = HINT_IDLE;
-    } else {
-      const present = new Set<string>();
-      const claims = input !== null && typeof input === 'object' ? input.claims : undefined;
-      if (Array.isArray(claims)) {
-        for (const claim of claims) {
-          if (claim === null || typeof claim !== 'object') continue;
-          const why = (claim as { why?: unknown }).why;
-          if (typeof why === 'string') present.add(why);
-        }
+    const present = new Set<string>();
+    const claims = input !== null && typeof input === 'object' ? input.claims : undefined;
+    if (Array.isArray(claims)) {
+      for (const claim of claims) {
+        if (claim === null || typeof claim !== 'object') continue;
+        const why = (claim as { why?: unknown }).why;
+        if (typeof why === 'string') present.add(why);
       }
-      if (present.has('sharp')) hint = HINT_SHARP;
-      else if (present.has('flat')) hint = HINT_FLAT;
-      else if (present.has('repeat')) hint = HINT_REPEAT;
-      else if (present.has('offTopic')) hint = HINT_OFF_TOPIC;
     }
+    if (present.has('sharp')) hint = HINT_SHARP;
+    else if (present.has('flat')) hint = HINT_FLAT;
+    else if (present.has('repeat')) hint = HINT_REPEAT;
+    else if (present.has('offTopic')) hint = HINT_OFF_TOPIC;
+    else if (idle) hint = HINT_IDLE;
     return hint === null ? null : capCodepoints(hint, STYLE_HINT_MAX_CHARS);
   } catch {
     return null;

@@ -11,6 +11,14 @@ import {
 
 const IDLE_HINT = '他这会儿闲，可以多说两句';
 
+/** Expected line per reason code — spelled out so an un-flipped priority goes red. */
+const HINT_BY_REASON: Record<ExcludeClaim['why'], string> = {
+  sharp: '轻一点',
+  flat: '说点有分量的',
+  repeat: '换个角度',
+  offTopic: '换个话题',
+};
+
 function codepoints(text: string): number {
   return Array.from(text).length;
 }
@@ -181,10 +189,23 @@ test('filterCandidates: everything dropped leaves kept empty', () => {
 
 // ---------------------------------------------------------------- hints
 
-test('deriveStyleHint: idle wins over everything', () => {
-  const hint = deriveStyleHint({ claims: [{ id: 's1', why: 'sharp' }], idle: true });
-  assert.equal(hint, IDLE_HINT);
-  assertWithinCap(hint);
+for (const why of EXCLUDE_REASONS) {
+  test(`deriveStyleHint: ${why} outranks idle`, () => {
+    const hint = deriveStyleHint({ claims: [{ id: 's1', why }], idle: true });
+    assert.equal(hint, HINT_BY_REASON[why]);
+    assert.notEqual(hint, IDLE_HINT);
+    assertWithinCap(hint);
+  });
+}
+
+test('deriveStyleHint: idle is only the fallback when no claim matches', () => {
+  assert.equal(deriveStyleHint({ claims: [], idle: true }), IDLE_HINT);
+  const unknownOnly = deriveStyleHint({
+    claims: [{ id: 's1', why: 'tooHeavy' } as unknown as ExcludeClaim],
+    idle: true,
+  });
+  assert.equal(unknownOnly, IDLE_HINT);
+  assertWithinCap(unknownOnly);
 });
 
 test('deriveStyleHint: single reason codes map to their own line', () => {
@@ -220,6 +241,34 @@ test('deriveStyleHint: flat outranks repeat and offTopic', () => {
   });
   assert.equal(hint, '说点有分量的');
   assertWithinCap(hint);
+});
+
+/** Every adjacent pair in the documented chain, each tested in BOTH claim orders. */
+const PRECEDENCE_PAIRS: Array<[ExcludeClaim['why'], ExcludeClaim['why']]> = [
+  ['sharp', 'flat'],
+  ['sharp', 'repeat'],
+  ['flat', 'repeat'],
+  ['repeat', 'offTopic'],
+];
+
+for (const [winner, loser] of PRECEDENCE_PAIRS) {
+  for (const order of ['winner first', 'winner last'] as const) {
+    test(`deriveStyleHint: ${winner} outranks ${loser} (${order})`, () => {
+      const claims: ExcludeClaim[] =
+        order === 'winner first'
+          ? [{ id: 's1', why: winner }, { id: 's2', why: loser }]
+          : [{ id: 's1', why: loser }, { id: 's2', why: winner }];
+      const hint = deriveStyleHint({ claims });
+      assert.equal(hint, HINT_BY_REASON[winner]);
+      assertWithinCap(hint);
+    });
+  }
+}
+
+test('deriveStyleHint: idle is a strict boolean, never a truthy value', () => {
+  for (const idle of ['true', 1, {}, []] as unknown[]) {
+    assert.equal(deriveStyleHint({ claims: [], idle: idle as boolean }), null);
+  }
 });
 
 test('deriveStyleHint: repeat outranks offTopic', () => {
