@@ -431,6 +431,53 @@ export function applyWake(project: ProjectState, at: string): ProjectState {
   return { ...project, closedAt: null, closedBy: null };
 }
 
+/**
+ * 纯函数：记录一次真实发起的搜索。
+ *
+ * 批次6 的契约（DESIGN-NEXT §9 的 3 次/14 天、2 次/24h 口径在读取时算）：
+ *  - 已结案 → 原样返回（结案后不再刷搜索记录，与 applyTouch 一致）；
+ *  - at 不是合法 ISO（复用 asTimeMs）→ 原样返回；
+ *  - lastWanderedAt = max(现有, at)，按毫秒比，相等保持不变（不改字符串形态）；
+ *  - searches：按时间升序插入；同一毫秒已存在则**幂等不重复**；**不裁剪**旧记录
+ *    ——窗口在读取时算，这样重放不依赖「写入时的 now」，状态可确定性重建；
+ *  - 其它字段（lastBySource / closedAt / closedBy）一个都不碰，也不新增键；
+ *  - 不改入参：无变化返回原引用，有变化返回浅拷贝（searches 是新数组）。
+ */
+export function applyWander(project: ProjectState, at: string): ProjectState {
+  if (isClosed(project)) return project;
+  const atMs = asTimeMs(at);
+  if (atMs === null) return project;
+
+  let changed = false;
+  const prevMs = asTimeMs(project.lastWanderedAt);
+  const lastWanderedAt = prevMs !== null && prevMs >= atMs ? project.lastWanderedAt : at;
+  if (lastWanderedAt !== project.lastWanderedAt) changed = true;
+
+  // 已存 searches 由 parse/canonical 保证升序；此处只找插入点并判重。
+  const searches = [...project.searches];
+  let insertAt = searches.length;
+  let duplicate = false;
+  for (let i = 0; i < searches.length; i++) {
+    const ms = asTimeMs(searches[i]);
+    if (ms === null) continue; // 防御：坏条目留在原位，不因它改变判重
+    if (ms === atMs) {
+      duplicate = true;
+      break;
+    }
+    if (ms > atMs) {
+      insertAt = i;
+      break;
+    }
+  }
+  if (!duplicate) {
+    searches.splice(insertAt, 0, at);
+    changed = true;
+  }
+
+  if (!changed) return project;
+  return { ...project, lastWanderedAt, searches };
+}
+
 export function findProject(state: ProjectsState, id: string): ProjectState | undefined {
   return state.projects.find((project) => project.id === id);
 }
@@ -444,6 +491,8 @@ export function findProject(state: ProjectsState, id: string): ProjectState | un
  *    时间用事件里代码取好的 at，本函数不碰 now、不判未来时间。
  *  - close：已结案 → 忽略（幂等）；未结案 → closedAt=at、closedBy=by。id 不存在 → 忽略。
  *  - wake：未结案 → 忽略（幂等）；已结案 → closedAt=null、closedBy=null。id 不存在 → 忽略。
+ *  - wander：id 不存在 → 忽略（搜索记录只给已存在的项目，不新建空条目）；
+ *    存在 → applyWander（结案/坏时间由它自己忽略）。
  *
  * seq 不在这里动：它是「已消费的 journal 记录条数」水位，由写入方（persistWithJournal）
  * 与重放方各自按同一条语义推进。本函数只归约项目内容。
@@ -495,6 +544,15 @@ export function applyProjectEvents(state: ProjectsState, events: ProjectEvent[])
       case 'wake': {
         if (!current) break; // id 不存在：忽略
         const next = applyWake(current, event.at);
+        if (next !== current) {
+          byId.set(id, next);
+          changed = true;
+        }
+        break;
+      }
+      case 'wander': {
+        if (!current) break; // id 不存在：忽略（不新建空条目）
+        const next = applyWander(current, event.at);
         if (next !== current) {
           byId.set(id, next);
           changed = true;

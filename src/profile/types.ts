@@ -84,7 +84,9 @@ export const JOURNAL_VERSION = 2;
 export type ProjectEvent =
   | { type: 'touch'; id: string; touches: { source: ProjectSource; at: string; ref: string }[] }
   | { type: 'close'; id: string; at: string; by: ProjectClosedBy }
-  | { type: 'wake'; id: string; at: string };
+  | { type: 'wake'; id: string; at: string }
+  /** v2.5 批次6：一次真实发起的搜索（时间由代码取 epoch ms 再转 ISO，模型碰不到）。 */
+  | { type: 'wander'; id: string; at: string };
 
 export interface JournalRecord {
   v?: number;

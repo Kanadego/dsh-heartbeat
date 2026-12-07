@@ -416,6 +416,13 @@ function parseProjectEvents(value: unknown): ProjectEvent[] | null | typeof BAD_
       events.push({ type: 'wake', id, at: item.at });
       continue;
     }
+    // v2.5 批次6：一次真实搜索。与 wake 同形（id + at 字符串），时间合法性
+    // 交给 projects.ts 的 asTimeMs——本层只回答「这一行能不能读」。
+    if (item.type === 'wander') {
+      if (typeof item.at !== 'string') return BAD_PROJECT_EVENTS;
+      events.push({ type: 'wander', id, at: item.at });
+      continue;
+    }
     return BAD_PROJECT_EVENTS; // unknown type: the line is unreadable, never silently dropped
   }
   return events;

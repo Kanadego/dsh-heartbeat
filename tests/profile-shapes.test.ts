@@ -153,11 +153,12 @@ test('③A journal: a corrupt v2 line is counted as badRecords, not silently app
 // silently dropping an event — a dropped event would decouple seq from the
 // journal's event count.
 
-test('v2.5 journal: all three project event types parse back, in order', () => {
+test('v2.5 journal: all four project event types parse back, in order', () => {
   const events = [
     { type: 'touch', id: 'proj-alpha', touches: [{ source: 'chat', at: '2026-12-01T10:00:00.000Z', ref: 'logs/heartbeat.jsonl#a' }] },
     { type: 'close', id: 'proj-alpha', at: '2026-12-02T10:00:00.000Z', by: 'panel' },
     { type: 'wake', id: 'proj-alpha', at: '2026-12-03T10:00:00.000Z' },
+    { type: 'wander', id: 'proj-alpha', at: '2026-12-04T10:00:00.000Z' },
   ];
   const parsed = tryParseJournalRecord({ ts: '2026-12-03T10:00:00.000Z', runId: 'r1', applied: [], rejected: [], v: 2, entries: [], projects: events });
   assert.ok(parsed, 'a valid line must parse');
@@ -177,12 +178,14 @@ test('v2.5 journal: a line without project events keeps its exact old key set', 
   assert.deepEqual(Object.keys(emptyBatch).sort(), ['applied', 'entries', 'rejected', 'runId', 'ts', 'v']);
 });
 
-test('v2.5 journal: four malformed project shapes make the line unreadable', () => {
+test('v2.5 journal: malformed project shapes make the line unreadable', () => {
   const base = { ts: '2026-12-03T10:00:00.000Z', runId: 'r1', applied: [], rejected: [], v: 2, entries: [] };
   const cases: Record<string, unknown> = {
     'unknown type': [{ type: 'expire', id: 'proj-alpha', at: '2026-12-03T10:00:00.000Z' }],
     'touch.touches not an array': [{ type: 'touch', id: 'proj-alpha', touches: 'chat' }],
     'close.by out of range': [{ type: 'close', id: 'proj-alpha', at: '2026-12-03T10:00:00.000Z', by: 'robot' }],
+    'wander.at not a string': [{ type: 'wander', id: 'proj-alpha', at: 123 }],
+    'wander.at missing': [{ type: 'wander', id: 'proj-alpha' }],
     'projects not an array': 'proj-alpha',
   };
   for (const [label, projects] of Object.entries(cases)) {
