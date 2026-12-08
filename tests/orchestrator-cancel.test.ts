@@ -339,3 +339,44 @@ test('dispose: an in-flight beat cancels the host turn with a disposed cause (is
     if (cause.kind === 'hook') assert.ok(cause.reason.trim() !== '', 'hook cancels must name a reason');
   }
 });
+
+// ── batch 3 / item 5: the disposer's order — cancel the turn, THEN abort ──
+//
+// The disposer must call cancelBeatInFlight() before abortBeatInFlight(): the
+// host takes only the first cancel cause, so the dispose has to surface as
+// `disposed` before the abort's onAbort can raise a coarser one. Both calls
+// land synchronously inside dispose(), so the order is pinned with a
+// call-order stub: a spy on the global AbortController records the moment
+// abort() is issued, and the agent's cancel hook records its own call.
+test('dispose: the in-flight cancel is issued before the beat abort (item 5 order)', async () => {
+  resetHomeAgent();
+  const seq: string[] = [];
+  const g = globalThis as unknown as { AbortController: typeof AbortController };
+  const RealAbortController = g.AbortController;
+  class SpyAbortController extends RealAbortController {
+    override abort(reason?: unknown): void {
+      seq.push('abort');
+      super.abort(reason);
+    }
+  }
+  let markStarted: () => void = () => {};
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  const agent = stubAgent((cause) => { seq.push(`cancel:${cause?.kind ?? 'none'}`); }, {
+    followup: () => { markStarted(); },
+    whenIdle: () => new Promise<void>(() => {}),
+  });
+  g.AbortController = SpyAbortController as unknown as typeof AbortController;
+  const h = makeBeatHarness(agent);
+  try {
+    startOrchestrator(h.deps);
+    const running = beat(h.deps, 'interval');
+    await started;
+    h.dispose();
+    await running;
+  } finally {
+    g.AbortController = RealAbortController;
+    resetRuntimeForTest();
+  }
+  assert.equal(seq[0], 'cancel:disposed', 'the disposer cancels the host turn first');
+  assert.equal(seq[1], 'abort', 'and only then aborts the beat controller');
+});
