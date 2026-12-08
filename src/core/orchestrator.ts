@@ -17,6 +17,10 @@ import { ensureRegistered } from '../notify/notify.js';
 
 import type { OrchestratorDeps } from './orchestrator/types.js';
 import { DISPOSE_ABORT_TEXT } from './orchestrator/abort.js';
+// Batch 3 / item 5: the single owner of every lifecycle timer. This file keeps
+// only the re-arm policy (when the next beat is due); the handles live in the
+// leaf scheduler module together with beat.ts's retry / wake / watchdog timers.
+import { arm, disarm, disarmAll, timerInfo, type TimerName } from './orchestrator/scheduler.js';
 
 // Batch 3 / D1: the type layer and the abort helpers moved into their own
 // modules. Re-export exactly what this module exported before, so the 30
@@ -195,43 +199,98 @@ export { pickSpokenLine } from './material.js';
 
 // ── the timer ───────────────────────────────────────────────────────────
 
+/** Per-instance state the re-arm policy owns. The disposer flips `disposed`
+ *  and drops the audit snapshot, so a reloaded instance re-announces its
+ *  schedule instead of inheriting this one's. */
+interface TimerLoopState {
+  /** Set by the disposer: stops the tick callback from re-arming the timer
+   *  after disposal (a setTimeout chain re-arms where setInterval did not). */
+  disposed: boolean;
+  /** Inputs of the last `interval_scheduled` line — the audit only fires on a
+   *  change (or the first schedule), so a steady rhythm stays quiet. */
+  lastScheduled: { intervalMin: number; jitterPct: number } | null;
+}
+
+function freshLoopState(): TimerLoopState {
+  return { disposed: false, lastScheduled: null };
+}
+
+/** The state of the most recently started instance. Only the diagnostic/test
+ *  entry point below reads it as a default; every live closure holds its own
+ *  state, so a stale disposer can never silence a newer instance. */
+let loopState = freshLoopState();
+
+/** Whether this instance already queued its one-shot 15s startup beat. Reset by
+ *  the disposer; NOT reset by a repeat start (see scheduleFirst). */
+let startupScheduled = false;
+
+/** Read-only diagnostic: when the pending timer of this name was armed, in
+ *  epoch ms; null when that name is not pending. The 15s startup beat is armed
+ *  only once per instance, so "did a second startOrchestrator() reset the 15s
+ *  window" is exactly "did this stamp move". */
+export function timerScheduledAt(name: TimerName): number | null {
+  return timerInfo(name)?.armedAt ?? null;
+}
+
+/** Queue the next interval hop from `intervalMin`, then re-arm from the LIVE
+ *  policy each time the hop fires: an interval edited on the card lands at the
+ *  next tick even if the reschedule hook did not fire.
+ *
+ *  The instance's state is passed in explicitly so the armed closure, the live
+ *  reschedule hook and the diagnostics below all drive the same bookkeeping. */
+export function scheduleRecurringBeat(
+  deps: OrchestratorDeps,
+  intervalMin: number,
+  state: TimerLoopState = loopState,
+): void {
+  disarm('interval'); // replace semantics: a re-arm never stacks
+  if (state.disposed) return;
+  const baseMs = Math.max(1, intervalMin) * 60_000;
+  const jitterPct = clampJitterPct(deps.policy.heartbeat.intervalJitterPct);
+  const delayMs = jitteredIntervalMs(baseMs, jitterPct);
+  const lastScheduled = state.lastScheduled;
+  if (!lastScheduled || lastScheduled.intervalMin !== intervalMin || lastScheduled.jitterPct !== jitterPct) {
+    appendAuditLine(deps.paths.logsDir + '/heartbeat.jsonl', { event: 'interval_scheduled', intervalMin, jitterPct, delayMs });
+    state.lastScheduled = { intervalMin, jitterPct };
+  }
+  arm('interval', delayMs, () => {
+    if (state.disposed) return;
+    runIntervalTick(deps, state);
+  });
+}
+
+/** One interval hop: run the beat, then queue the next one from the LIVE policy
+ *  (the read happens after the beat, so a card edit lands on the very next hop
+ *  even if the reschedule hook did not fire).
+ *
+ *  Exported for tests only: driving it directly is exactly what the armed timer
+ *  does, so the re-arm reading the live policy can be pinned without waiting out
+ *  a whole interval. */
+export function runIntervalTick(deps: OrchestratorDeps, state: TimerLoopState = loopState): void {
+  if (state.disposed) return;
+  void beat(deps, 'interval');
+  scheduleRecurringBeat(deps, Math.max(1, deps.policy.heartbeat.intervalMin), state);
+}
+
 /** Start the timer (cordis-managed lifecycle). */
 export function startOrchestrator(deps: OrchestratorDeps): void {
   appendAuditLine(deps.paths.logsDir + '/heartbeat.jsonl', {
     event: 'orchestrator_started', intervalMin: deps.policy.heartbeat.intervalMin,
   });
   deps.ctx.logger.info('heartbeat: orchestrator started (interval %s min)', deps.policy.heartbeat.intervalMin);
-  let timer: NodeJS.Timeout | undefined;
-  let first: NodeJS.Timeout | undefined;
-  let firstScheduled = false;
-  /** Set by the disposer: stops the tick callback from re-arming the timer
-   *  after disposal (a setTimeout chain re-arms where setInterval did not). */
-  let disposed = false;
-  /** Inputs of the last `interval_scheduled` line — the audit only fires on a
-   *  change (or the first schedule), so a steady rhythm stays quiet. */
-  let lastScheduled: { intervalMin: number; jitterPct: number } | null = null;
-  const scheduleRecurring = (intervalMin: number) => {
-    if (timer) clearTimeout(timer);
-    if (disposed) return;
-    const baseMs = Math.max(1, intervalMin) * 60_000;
-    const jitterPct = clampJitterPct(deps.policy.heartbeat.intervalJitterPct);
-    const delayMs = jitteredIntervalMs(baseMs, jitterPct);
-    if (!lastScheduled || lastScheduled.intervalMin !== intervalMin || lastScheduled.jitterPct !== jitterPct) {
-      appendAuditLine(deps.paths.logsDir + '/heartbeat.jsonl', { event: 'interval_scheduled', intervalMin, jitterPct, delayMs });
-      lastScheduled = { intervalMin, jitterPct };
-    }
-    timer = setTimeout(() => {
-      if (disposed) return;
-      void beat(deps, 'interval');
-      // Re-arm from the live policy: an interval edited on the card lands at
-      // the next hop even if the reschedule hook did not fire.
-      scheduleRecurring(Math.max(1, deps.policy.heartbeat.intervalMin));
-    }, delayMs);
-  };
+  // A start always begins a fresh schedule lineage for the interval chain.
+  const state = freshLoopState();
+  loopState = state;
+  const scheduleRecurring = (intervalMin: number) => scheduleRecurringBeat(deps, intervalMin, state);
   const scheduleFirst = () => {
-    if (firstScheduled) return; // r5 fix: never queue more than one first beat
-    firstScheduled = true;
-    first = setTimeout(() => { void beat(deps, 'startup'); }, 15_000);
+    // r5 fix: never queue more than one first beat. The flag lives for the
+    // instance, not for this call: a second startOrchestrator() on a live
+    // instance must not push the 15s startup window forward again (that would
+    // let a host that re-runs start on every config touch starve the first
+    // beat forever). The disposer clears it.
+    if (startupScheduled) return;
+    startupScheduled = true;
+    arm('startup', 15_000, () => { void beat(deps, 'startup'); });
   };
   registerReschedule((intervalMin: number) => {
     scheduleRecurring(intervalMin);
@@ -242,9 +301,12 @@ export function startOrchestrator(deps: OrchestratorDeps): void {
   // Host effect contract: fn runs immediately, returns the disposer.
   deps.ctx.effect(() => {
     return () => {
-      disposed = true;
-      if (timer) clearTimeout(timer);
-      if (first) clearTimeout(first);
+      state.disposed = true;
+      // Batch 3 / item 5: one call owns all five lifecycle timers — interval,
+      // startup, retry, wake and watchdog — whichever module armed them. A
+      // disposer that has to remember each handle is how a hot reload kept a
+      // ghost timer alive and double-fired the beat.
+      disarmAll();
       // Cancel an in-flight beat's agent turn: clearing the timers alone leaves
       // the current turn running, and the host waits for graceful task teardown
       // before it can exit (desktop update once stalled on exactly this).
@@ -275,7 +337,8 @@ export function startOrchestrator(deps: OrchestratorDeps): void {
       // Focus mode is module state by design (restart/reload = resume), and
       // the schedule bookkeeping belongs to this instance alone.
       resetFocusUntil();
-      lastScheduled = null;
+      state.lastScheduled = null;
+      startupScheduled = false; // the next instance is entitled to its own 15s window
       deps.ctx.logger.info('heartbeat: orchestrator timer disposed');
     };
   }, 'heartbeat: timer');

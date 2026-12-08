@@ -13,9 +13,11 @@
 // / disposeBeatRuntime) let the startOrchestrator shim operate this state
 // without naming it, and they stay out of that re-export list.
 //
-// scheduleDeferredRetry and scheduleTokenSaverWake call back into beat() from
-// their timers, so both timers MUST live in this file: a separate timers.ts
-// would form an immediate timers -> beat -> timers static cycle.
+// scheduleDeferredRetry and scheduleTokenSaverWake call back into beat(), but
+// this file no longer owns a timer handle: every lifecycle timer (retry, wake,
+// watchdog — and the interval/startup chain that lives in orchestrator.ts) is
+// armed through the leaf module ./scheduler.js, the single owner of the timer
+// table (batch 3 / item 5). beat.ts keeps only what the timers call back into.
 
 import type { OrchestratorDeps, AgentCancelCause, BeatContext, BeatTrigger } from './types.js';
 import { appendAuditLine } from '../audit-log.js';
@@ -48,6 +50,7 @@ import {
 import { expressionPhases } from './expression.js';
 import { writeBeatStatus } from './status.js';
 import { BeatAbortedError, abortText, withTimeout } from './abort.js';
+import { arm, disarm } from './scheduler.js';
 
 // persisted singletons across beats and boots
 let beating = false;
@@ -57,7 +60,6 @@ let beating = false;
  * update aborted with "Host did not complete graceful task teardown" while a
  * beat was mid-flight). */
 let beatCancel: (() => void) | undefined;
-let beatWatchdog: ReturnType<typeof setTimeout> | undefined;
 /**
  * ⑤A (2026-10-17 review, HB-08): the beat's cancellation handle. The watchdog
  * and the disposer used to only clear flags — the wedged request, subprocess and
@@ -86,10 +88,7 @@ let beatToken = 0;
 const BEAT_WATCHDOG_MS = 45 * 60_000;
 
 export function clearBeatWatchdog(): void {
-  if (beatWatchdog !== undefined) {
-    clearTimeout(beatWatchdog);
-    beatWatchdog = undefined;
-  }
+  disarm('watchdog');
 }
 
 /** H-03: per-phase ceilings, so one wedged phase cannot eat the whole beat (the
@@ -105,16 +104,21 @@ const WANDER_TIMEOUT_MS = 15 * 60_000;
  * attempt comes at 60s × 2^n, capped at 30 min; any successful acquisition
  * resets the counter. Scheduled beats continue in parallel as usual. */
 let deferredRetries = 0;
-let retryTimer: NodeJS.Timeout | undefined;
 
 export function scheduleDeferredRetry(deps: OrchestratorDeps): void {
-  if (retryTimer) return; // a retry is already pending
+  // mode 'once' is the "a retry is already pending" guard: the arm is refused
+  // and the backoff ladder does not advance.
   const delayMs = Math.min(60_000 * 2 ** deferredRetries, 1_800_000);
+  const armed = arm('retry', delayMs, () => { void beat(deps, 'retry'); }, { mode: 'once' });
+  if (!armed) return;
   deferredRetries += 1;
-  retryTimer = setTimeout(() => {
-    retryTimer = undefined;
-    void beat(deps, 'retry');
-  }, delayMs);
+}
+
+/** Read-only diagnostic (tests/diagnostics only): how far up the deferred-retry
+ *  backoff ladder this instance has climbed — i.e. how many retries were
+ *  actually armed. It never feeds a scheduling decision. */
+export function deferredRetryCount(): number {
+  return deferredRetries;
 }
 
 /** Token-saver (v1.7.0, UI toggle): idle seconds beyond which the whole beat
@@ -131,24 +135,20 @@ export const TOKEN_SAVER_IDLE_SECONDS = 1800;
  * check) and a full beat the moment the user is back. */
 export const TOKEN_SAVER_WAKE_MS = 3 * 60_000;
 
-/** Wake-check state: armed while paused, cleared by the first beat that runs. */
-let wakeTimer: NodeJS.Timeout | undefined;
+/** Wake-check state: armed while paused (as the 'wake' timer in scheduler.ts),
+ *  cleared by the first beat that runs. */
 let pausedSince = 0;
 let heldChecks = 0;
 
 export function clearTokenSaverWake(): void {
-  if (wakeTimer) {
-    clearTimeout(wakeTimer);
-    wakeTimer = undefined;
-  }
+  disarm('wake');
 }
 
 /** Re-probe the gate while paused; start a full beat as soon as he is back. */
 export function scheduleTokenSaverWake(deps: OrchestratorDeps): void {
   if (!pausedSince) pausedSince = Date.now();
-  if (wakeTimer) return;
-  wakeTimer = setTimeout(() => {
-    wakeTimer = undefined;
+  // mode 'once': one wake check at a time (the refused arm returns false).
+  arm('wake', TOKEN_SAVER_WAKE_MS, () => {
     void (async () => {
       try {
         if (await tokenSaverActive(deps)) {
@@ -165,8 +165,7 @@ export function scheduleTokenSaverWake(deps: OrchestratorDeps): void {
         void beat(deps, 'wake');
       } catch { /* a timer must never throw */ }
     })();
-  }, TOKEN_SAVER_WAKE_MS);
-  wakeTimer.unref?.();
+  }, { mode: 'once', unref: true });
 }
 
 /**
@@ -218,7 +217,7 @@ export async function beat(deps: OrchestratorDeps, trigger: BeatTrigger = 'inter
   // H-03: arm the watchdog before anything that can hang (phases, fetches,
   // subprocesses).
   clearBeatWatchdog();
-  beatWatchdog = setTimeout(() => {
+  arm('watchdog', BEAT_WATCHDOG_MS, () => {
     if (!beating || token !== beatToken) return;
     // ⑤A: cancel before clearing the flag. The wedged phase stops at its next
     // await — subprocess killed, model turn cancelled — instead of running on
@@ -230,8 +229,7 @@ export async function beat(deps: OrchestratorDeps, trigger: BeatTrigger = 'inter
       event: 'beat_watchdog',
       reason: `beat still running after ${Math.round(BEAT_WATCHDOG_MS / 60_000)} min — beat cancelled, waiting for the next natural tick`,
     });
-  }, BEAT_WATCHDOG_MS);
-  beatWatchdog.unref?.();
+  }, { mode: 'once', unref: true });
   try {
     appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'beat_start', trigger });
     const beatStart = new Date(now).toISOString();
@@ -403,6 +401,6 @@ export function disposeBeatRuntime(): void {
   deferredRetries = 0;
   pausedSince = 0;
   heldChecks = 0;
-  if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined; }
+  disarm('retry');
   clearTokenSaverWake();
 }
