@@ -179,11 +179,11 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 
 决策 JSON 在既有的 `{seed_ids, doing}` 之外多一个可选字段 `exclude: [{id, why}]`，`why` 只接受 `offTopic` / `repeat` / `sharp` / `flat` 四个固定枚举码，含义都是「本轮不递」。`src/core/decision-filter.ts` 负责解析与过滤：id 去空白后必须是非空字符串，未知码只作废该条、重复 id 只留第一条；模型没给、字段格式不对、或 id 不属于本轮候选，一律等于没筛（fail-open），不抛错、不补默认码。过滤只作用本轮候选副本，素材池记录、去重与生命周期都不变；剔空后按既有 `silent` 收尾（`reason=no material`，与素材池为空的 `no candidates` 区分），不投递、不计表达额度、不触发不透明重试。
 
-风格提示最多一行、≤ `STYLE_HINT_MAX_CHARS`（15）码点，按固定文案逐级取第一个命中：idle「他这会儿闲，可以多说两句」→ sharp「轻一点」→ flat「说点有分量的」→ repeat「换个角度」→ offTopic「换个话题」。它只进决策轮，不进投递包、不进陪伴会话；没有提示时完全不输出该行，人格仍优先于提示。
+风格提示最多一行、≤ `STYLE_HINT_MAX_CHARS`（15）码点，按固定文案逐级取第一个命中：sharp「轻一点」→ flat「说点有分量的」→ repeat「换个角度」→ offTopic「换个话题」→ 四条都不命中且窗口 idle 时才回落「他这会儿闲，可以多说两句」。这样排序是因为 `src/gate/gate.ts` 在窗口 busy 时直接 SILENT，能进决策轮的只有 idle/unknown，把 idle 排在最前会让四条排除派生提示几乎永不出现；idle 只作兜底。它只进决策轮，不进投递包、不进陪伴会话；没有提示时完全不输出该行，人格仍优先于提示。
 
 排除声明同时落进 `gate.json` 的可选字段 `lastExclude`（`{id, why}` 数组，`why` 必须是合法码、最多 8 条，每跳无条件覆盖），供下一跳派生风格提示；它只表示「那一轮不递」，不删素材池，也不在下一跳继续剔除候选。本轮 `{id, why}` 就缓存在这里（`id` 与 `why` 都保留），但它不进审计日志、不写正文，也不落任何画像原文——审计只记条数与原因计数。
 
-落地时序：纯函数层（`src/profile/comm-boundary.ts`、`src/core/decision-filter.ts`）随 commit `cb6df78` 已合入；提示词接线、`decision_exclude` 审计事件与 `gate.json` 的 `lastExclude` 落盘随批次 8 接线单落地，该单合入前 HEAD 上这几条只存在于纯函数层。
+落地时序：纯函数层（`src/profile/comm-boundary.ts`、`src/core/decision-filter.ts`）随 commit `cb6df78` 已合入；提示词接线、`decision_exclude` 审计事件与 `gate.json` 的 `lastExclude` 落盘随 commit `4607f09` 已合入；styleHint 优先级随后续改动（`7a0fb9f`，配套用例 `6ae0c8b`）改为 claims 优先、idle 兜底。
 
 #### 五个陪伴 Agent 工具
 

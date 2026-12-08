@@ -107,7 +107,7 @@ Native 与 ModLens 识图提示都可获得一行短期上下文，由代码从�
 - fail-open：模型没给 `exclude`、字段格式不对、id 不属于本包、或 `why` 不在四码枚举里，一律不筛，按原样走（未知码只作废该条，重复 id 只留第一条）；宁可漏一条，也不误杀或让解析失败变成沉默。
 - 筛选只作用于本次候选副本，不删除/归档素材池记录，不改变去重和生命周期。
 - 筛选后无候选按已有 `silent` 收尾（`reason=no material`，与素材池为空的 `no candidates` 区分），不能绕过闸门或触发不透明重试。
-- 风格提示 ≤15 码点，按固定文案取第一个命中：idle「他这会儿闲，可以多说两句」→ sharp「轻一点」→ flat「说点有分量的」→ repeat「换个角度」→ offTopic「换个话题」；只进决策轮，不进投递包、不进陪伴会话，没有提示时完全不输出该行。不得传整份沟通偏好或暴露画像来源。
+- 风格提示 ≤15 码点，按固定文案取第一个命中：sharp「轻一点」→ flat「说点有分量的」→ repeat「换个角度」→ offTopic「换个话题」→ 四条都不命中且窗口 idle 时才回落「他这会儿闲，可以多说两句」（`src/gate/gate.ts` 在 busy 时直接 SILENT，决策轮只见 idle/unknown，idle 排最前会让排除派生提示几乎永不出现）；只进决策轮，不进投递包、不进陪伴会话，没有提示时完全不输出该行。不得传整份沟通偏好或暴露画像来源。
 - 跨跳口径：本拍接受的排除声明另存进 `gate.json` 的可选 `lastExclude`（`{id, why}`，`why` 须为合法码、最多 8 条，每跳无条件覆盖），供下一跳派生风格提示；它只表示「那一轮不递」，不删素材池，也不在下一跳继续剔除候选。
 - 主会话人格优先；style hint 是建议，不覆盖 persona。
 - 过滤的判定交给模型（已定，2026-12-05）：纯关键词命中效果不好，标题和内容经常对不上；但它只做「排除声明」，不碰素材池，也不决定发不发。
@@ -251,19 +251,19 @@ src/core/orchestrator.ts 保留单跳总顺序、阶段协调、单飞锁/取消
 
 ### 批次 8：沟通偏好候选过滤与 styleHint
 
-拆两段：8a 是纯函数层（已随 `cb6df78` 进 main），8b 是接线（提示词、审计、`gate.json`），后者在接线单合入前不算落地。
+拆两段：8a 是纯函数层（已随 `cb6df78` 进 main），8b 是接线（提示词、审计、`gate.json`），已随 `4607f09` 合入并算落地。
 
 **8a 纯函数层（`src/profile/comm-boundary.ts`、`src/core/decision-filter.ts`，随 `cb6df78` 已合入）**
 
 - [x] 依据 supersededBy 选最新有效的 stable 明确负面偏好，最多 5 条、每条 ≤60 字（按码点计）；冲突按最新证据；不传整份 comm 画像。
 - [x] 代码判定 ID 是否属于本轮候选、去重后只过滤本次副本；不改素材池。缺失/格式错/未知 ID/解析问题均 fail-open（`parseExcludeClaims` / `filterCandidates` / `deriveStyleHint` 纯函数，不碰 I/O）。
-- [x] 纯函数层测试：`tests/comm-boundary.test.ts` 40 例、`tests/decision-filter.test.ts` 26 例，覆盖坏字段、越权/重复 ID、长度边界与 fail-open。
+- [x] 纯函数层测试：`tests/comm-boundary.test.ts` 40 例、`tests/decision-filter.test.ts` 8a 交付 26 例、8c 补至 39 例，覆盖坏字段、越权/重复 ID、长度边界与 fail-open。
 
-**8b 接线（随接线单合入；此单合入前 main 上无调用点）**
+**8b 接线（随 `4607f09` 合入）**
 
-- [ ] 扩展既有反刍备料提示与决策 JSON：`exclude` 可选，`why` 固定四码；明确只表示排除本轮候选；候选副本剔除后在既有 `silent` 收尾（`reason=no material`，与素材池为空的 `no candidates` 区分），不投递、不计表达额度、不隐藏重试。
-- [ ] 接通 `deriveStyleHint`：≤15 码点、仅调语气/篇幅、只进决策轮，不覆盖 persona，不进投递包。
-- [ ] 接通审计 `decision_exclude`（`dropped`、`why`，以及仅在 id 越权时出现的 `invalid`）与 `gate.json` 的 `lastExclude`（≤8 条、每跳覆盖），补对应接线测试。
+- [x] 扩展既有反刍备料提示与决策 JSON：`exclude` 可选，`why` 固定四码；明确只表示排除本轮候选；候选副本剔除后在既有 `silent` 收尾（`reason=no material`，与素材池为空的 `no candidates` 区分），不投递、不计表达额度、不隐藏重试。
+- [x] 接通 `deriveStyleHint`：≤15 码点、仅调语气/篇幅、只进决策轮，不覆盖 persona，不进投递包。
+- [x] 接通审计 `decision_exclude`（`dropped`、`why`，以及仅在 id 越权时出现的 `invalid`）与 `gate.json` 的 `lastExclude`（≤8 条、每跳覆盖），补对应接线测试。
 
 **验收：** 不新增模型调用；不会误删/归档素材或因输出格式问题意外阻断原决策；不实现软退避。
 
@@ -358,4 +358,4 @@ src/core/orchestrator.ts 保留单跳总顺序、阶段协调、单飞锁/取消
 
 **默认值清单**（可实测后调整）：25% 项目入池概率、活跃升权 ×1.5、screen/browse 半 TTL 7 天、每项目 3 次搜索（滚动 14 天）、每天 2 个项目候选（滚动 24 小时）、项目冷却 72 小时、识图 ≤3 项目 / ≤24 字 / ≤80 字、style hint ≤15 码点、沟通边界 ≤5 条 / 每条 ≤60 字（按码点计）。
 
-**状态**：设计已冻结；批次 1–7 已落地，批次 8 的纯函数层随 `cb6df78` 合入、接线单在途，批次 9（集成、迁移与发布验收）待开工。
+**状态**：设计已冻结；批次 1–8 已落地（其中批次 3 第 5 项、批次 4 第 3 项与第 6 项仍有缺口，单独立项），批次 9（集成、迁移与发布验收）待开工。
