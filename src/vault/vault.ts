@@ -342,16 +342,34 @@ function readContainer(guard: PathGuard, file: string): Buffer {
   return fs.readFileSync(file);
 }
 
-/** Plaintext bytes -> KHBV2 container, renamed into place (atomic replace). */
-function writeContainer(guard: PathGuard, file: string, data: Buffer): void {
+/** Plaintext bytes -> KHBV2 container, renamed into place (atomic + durable).
+ *
+ *  DURABILITY (v2.5, 批次4 ⑥): the tmp container is fsync'd BEFORE the rename.
+ *  rename only orders the directory entry — it does not flush the file's data —
+ *  so without the fsync a crash right after the rename could leave the name
+ *  pointing at a file whose pages never reached the disk. A failed fsync still
+ *  lands in the finally block, which removes (and, for plaintext, burns) the
+ *  tmp: nothing half-written is ever published. */
+function writeContainer(guard: PathGuard, file: string, data: Buffer, fsImpl: typeof fs = fs): void {
   const f = guard.assert(file);
-  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fsImpl.mkdirSync(path.dirname(f), { recursive: true });
   const enc = tmpEncName(f);
+  let fd: number | null = null;
   try {
-    fs.writeFileSync(enc, encryptBlob(masterKey(guard), data));
-    fs.renameSync(enc, f);
+    const bytes = encryptBlob(masterKey(guard), data);
+    fd = fsImpl.openSync(enc, 'w');
+    fsImpl.writeFileSync(fd, bytes);
+    fsImpl.fsyncSync(fd);
+    fsImpl.closeSync(fd);
+    fd = null;
+    fsImpl.renameSync(enc, f);
   } finally {
-    fs.rmSync(enc, { force: true });
+    if (fd !== null) {
+      try {
+        fsImpl.closeSync(fd);
+      } catch { /* best effort: the pending error is the one that matters */ }
+    }
+    fsImpl.rmSync(enc, { force: true });
   }
 }
 
@@ -375,9 +393,11 @@ export function loadJson<T>(guard: PathGuard, file: string): T | null {
   return JSON.parse(readContainer(guard, f).toString('utf8')) as T;
 }
 
-/** Write JSON as a KHBV2 container. */
-export function saveJson(guard: PathGuard, file: string, value: unknown): void {
-  writeContainer(guard, file, Buffer.from(JSON.stringify(value, null, 2), 'utf8'));
+/** Write JSON as a KHBV2 container. `fsImpl` exists only so tests can spy on
+ *  the open → write → fsync → close → rename order; production always passes
+ *  the real `node:fs`. */
+export function saveJson(guard: PathGuard, file: string, value: unknown, fsImpl: typeof fs = fs): void {
+  writeContainer(guard, file, Buffer.from(JSON.stringify(value, null, 2), 'utf8'), fsImpl);
 }
 
 /** Read a plaintext UTF-8 text file (ledger etc.), with fallback. */
@@ -390,15 +410,31 @@ export function readText(guard: PathGuard, file: string, fallback = ''): string 
   }
 }
 
-/** Write a plaintext UTF-8 text file atomically (ledger etc.). */
-export function writeText(guard: PathGuard, file: string, content: string): void {
+/** Write a plaintext UTF-8 text file atomically AND durably (ledger, rebuild
+ *  reports, pre-restore backups).
+ *
+ *  Same fsync-before-rename rule as writeContainer (v2.5, 批次4 ⑥): the rename
+ *  publishes the name, the fsync makes the bytes behind it survive a crash. A
+ *  failed write/fsync still burns the tmp in the finally block, so no partial
+ *  plaintext is left behind. */
+export function writeText(guard: PathGuard, file: string, content: string, fsImpl: typeof fs = fs): void {
   const f = guard.assert(file);
-  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fsImpl.mkdirSync(path.dirname(f), { recursive: true });
   const tmp = tmpPlainName(f);
+  let fd: number | null = null;
   try {
-    fs.writeFileSync(tmp, content, 'utf8');
-    fs.renameSync(tmp, f);
+    fd = fsImpl.openSync(tmp, 'w');
+    fsImpl.writeFileSync(fd, content, 'utf8');
+    fsImpl.fsyncSync(fd);
+    fsImpl.closeSync(fd);
+    fd = null;
+    fsImpl.renameSync(tmp, f);
   } finally {
+    if (fd !== null) {
+      try {
+        fsImpl.closeSync(fd);
+      } catch { /* best effort: the pending error is the one that matters */ }
+    }
     burnFileSync(tmp);
   }
 }

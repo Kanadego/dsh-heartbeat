@@ -40,6 +40,7 @@ import {
   ARCHIVE_PREFIX,
   listSnapshots,
   restoreInEffect,
+  tryProfileWriteLock,
   type ProfileSnapshot,
 } from './store.js';
 import { loadProjectsState, saveProjectsState } from './projects.js';
@@ -117,7 +118,29 @@ export function snapshotDue(guard: PathGuard, dataDir: string, threshold = SNAPS
  *  the dated snapshot archive (the restore point)
  *  and collapses same-day archives to this one. Returns a report; never throws
  *  on missing data (nothing to fold is a no-op, reported as such). */
-export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.now()): SnapshotReport {
+export function snapshotProfile(
+  guard: PathGuard,
+  dataDir: string,
+  now = Date.now(),
+  opts: { lockWaitMs?: number } = {},
+): SnapshotReport {
+  // The fold READS the live journal and then TRUNCATES it after moving the
+  // records into a shard, so an append landing in between would be lost
+  // outright (the record is neither folded nor left in the live file). One
+  // lock therefore covers read → replay → snapshot/projections → shard →
+  // truncate. A fold is maintenance, so a busy lock degrades to a skip
+  // (audited by tryProfileWriteLock) instead of failing the beat.
+  const report = tryProfileWriteLock(guard, dataDir, () => snapshotProfileLocked(guard, dataDir, now), {
+    reason: 'snapshot fold',
+    waitMs: opts.lockWaitMs,
+  });
+  if (report === null) return { ok: false, reason: 'locked out' };
+  return report;
+}
+
+/** Body of snapshotProfile; the caller holds the profile write lock (the
+ *  projection write below relies on that and must not take the lock again). */
+function snapshotProfileLocked(guard: PathGuard, dataDir: string, now: number): SnapshotReport {
   const journalFile = journalFilePath(dataDir);
   let raw = '';
   try {
@@ -168,6 +191,8 @@ export function snapshotProfile(guard: PathGuard, dataDir: string, now = Date.no
   try {
     const disk = loadProjectsState(guard, dataDir);
     if (!disk.ok || JSON.stringify(disk.state) !== JSON.stringify(baseline)) {
+      // saveProjectsState is the raw projection write — no lock of its own, the
+      // fold's lock is already held here.
       saveProjectsState(guard, dataDir, baseline);
     }
   } catch { /* the projection is rebuildable; the journal is the authority */ }

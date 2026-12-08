@@ -351,7 +351,13 @@ export function loadProjectsState(
   return { state: parsed.state, ok: parsed.ok, exists: true, ...(parsed.reason ? { reason: parsed.reason } : {}) };
 }
 
-/** 加密原子写（vault.loadJson / saveJson 即 KHBV2），只写这一个文件。 */
+/** 加密原子写（vault.loadJson / saveJson 即 KHBV2），只写这一个文件。
+ *
+ *  LOCK: 本函数不拿锁 —— projects-state.json 是 journal 的投影，写它与写
+ *  journal / profile.json 必须同一把锁（store.ts 的 profile 写锁）。入口要么是
+ *  persistWithJournal / rebuildProfile / restoreAt / snapshotProfile（已持锁），
+ *  要么是 syncProjectsState 的 tryProfileWriteLock（忙则降级跳过）。新调用点
+ *  必须先确认自己在这两条路径之一，别直接裸调。 */
 export function saveProjectsState(guard: PathGuard, dataDir: string, state: ProjectsState): void {
   saveJson(guard, path.join(dataDir, PROJECTS_STATE_FILE), canonicalState(state));
 }

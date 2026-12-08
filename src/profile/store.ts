@@ -38,6 +38,7 @@ import {
 } from './projects.js';
 import { matchFilesRecursive } from '../core/fs-walk.js';
 import { appendAuditLine } from '../core/audit-log.js';
+import { tryWithFileLock, withFileLock } from '../core/file-lock.js';
 
 const DAY_MS = 86_400_000;
 
@@ -47,6 +48,110 @@ export function profileFilePath(dataDir: string): string {
 
 export function journalFilePath(dataDir: string): string {
   return path.join(dataDir, 'profile_journal.jsonl');
+}
+
+// ── the profile write lock (v2.5, DESIGN-NEXT §8 批次4 ⑥) ───────────────────
+// profile_journal.jsonl / profile.json / projects-state.json are ONE state: the
+// journal is the authority, the two projections are derived from it. Writers in
+// this process (beat, panel/RPC tools) and in OTHER processes (the CLI is a
+// second node process against the same files) all mutate the same three files,
+// so every write path takes ONE lock — the journal's sibling lock file.
+//
+// Re-reading before every write (commitOps) fixed the "hold a doc across a
+// turn" bug but not the read-modify-write itself: two interleaved
+// load→mutate→save cycles still let the second overwrite the first. That is
+// what file-lock.ts exists for, and the profile 三件套 used none of it.
+//
+// Call graph checked by grep before choosing the lock (2026-12-08):
+//   appendJournalLine     → withFileLock(journal)          [entry point]
+//   persistWithJournal    → withFileLock(journal)          [entry point]
+//     ├ writeJournalLine       raw fd append, NO lock
+//     ├ saveJson(profile)      vault container write; its ONLY other lock is
+//     │                        the vault-key lock on first creation
+//     │                        (order journal → key; never the reverse, no cycle)
+//     └ writeProjectsProjection  load + save of the projection, NO lock
+//   rebuildProfile        → withFileLock(journal) → replay + *Unlocked* writes
+//   restoreAt             → withFileLock(journal) → backups + *Unlocked* writes
+//   syncProjectsState     → tryProfileWriteLock  (a beat degrades, never fails)
+//   snapshotProfile       → tryProfileWriteLock  (the fold TRUNCATES the live
+//                           journal, so read→replay→truncate must be one lock)
+//   panel/RPC close+wake  → projects-tool → commitOps → persistWithJournal
+//   profile wipe          → withFileLock(journal)
+//
+// DISCIPLINE: the lock is NOT re-entrant. Anything called while it is held must
+// use the *Unlocked* / raw helpers (writeJournalLine, rewriteProjectProjection
+// Unlocked, saveProjectsState). Wrapping a locking entry point inside another
+// lock in this file just stalls for the wait window and then fails.
+
+/** Lock options; tests pass a few tens of ms instead of the production wait. */
+function lockOpts(waitMs?: number): { waitMs?: number } {
+  return waitMs === undefined ? {} : { waitMs };
+}
+
+/** One durable journal line over an exclusive fd: open('a') → write → fsync →
+ *  close. fsync is what makes the append survive a crash or power loss — before
+ *  this the line could sit in the page cache while the caller believed the
+ *  authoritative write had landed.
+ *
+ *  Any failure closes the fd (best effort) and rethrows: a journal write must
+ *  NEVER look successful when it did not land. NO lock of its own — callers
+ *  either take it (appendJournalLine) or already hold it (persistWithJournal).
+ */
+function writeJournalLine(guard: PathGuard, file: string, line: string, fsImpl: typeof fs = fs): void {
+  const abs = guard.assert(file);
+  let fd: number | null = null;
+  try {
+    fd = fsImpl.openSync(abs, 'a');
+    fsImpl.writeSync(fd, line + '\n');
+    fsImpl.fsyncSync(fd);
+    fsImpl.closeSync(fd);
+    fd = null;
+  } catch (e) {
+    if (fd !== null) {
+      try {
+        fsImpl.closeSync(fd);
+      } catch { /* best effort: the original error is the truth */ }
+    }
+    throw e;
+  }
+}
+
+/** Append one durable journal line UNDER THE PROFILE LOCK.
+ *
+ *  The lock is what keeps a CLI/RPC append from interleaving with the beat's
+ *  (the byte append is small, but "no lock" also meant no ordering guarantee
+ *  against a concurrent truncating fold). A missing parent directory is created
+ *  first, so a first-run append does not race the mkdir.
+ *
+ *  fsImpl exists ONLY so tests can pin the open→write→fsync→close order;
+ *  production callers pass the default (node:fs). */
+export function appendJournalLine(guard: PathGuard, file: string, line: string, fsImpl: typeof fs = fs): void {
+  fs.mkdirSync(path.dirname(guard.assert(file)), { recursive: true });
+  withFileLock(file, () => writeJournalLine(guard, file, line, fsImpl));
+}
+
+/** Run fn under THE profile write lock, degrading to a skip when another
+ *  writer holds it. This is the answer for write paths whose loss does not cost
+ *  authority (the projects projection and the snapshot fold): a beat must never
+ *  be blocked by a derived file, so a timeout audits one
+ *  profile_write_locked_out line (stable metadata only — never entry content)
+ *  and returns null. The caller must SKIP its write; retrying it unlocked would
+ *  be the lock that exists only in name (file-lock.ts HB-03). */
+export function tryProfileWriteLock<T>(
+  guard: PathGuard,
+  dataDir: string,
+  fn: () => T,
+  opts: { waitMs?: number; reason: string },
+): T | null {
+  const result = tryWithFileLock(journalFilePath(dataDir), fn, lockOpts(opts.waitMs));
+  if (result === null) {
+    appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), {
+      event: 'profile_write_locked_out',
+      reason: opts.reason,
+      ...(opts.waitMs !== undefined ? { waitMs: opts.waitMs } : {}),
+    });
+  }
+  return result;
 }
 
 // ── snapshot basepoint (v1.8.0, design doc §14 ③) ─────────────────────────
@@ -581,6 +686,9 @@ export interface PersistWithJournalOpts {
   /** Audit sink for a failed projection write; defaults to
    *  `<dataDir>/logs/heartbeat.jsonl`. Tests use it to prove it fired. */
   onProjectionError?: (e: unknown) => void;
+  /** Override the lock wait (production default 3 s). Tests use a few tens of
+   *  ms so a contended-lock case does not sit in the retry loop. */
+  lockWaitMs?: number;
 }
 
 /** Journal FIRST, projection second (DESIGN-NEXT §8 批次4 ④ / §9-F20).
@@ -604,36 +712,48 @@ export function persistWithJournal(
   const v = record.entries === undefined ? undefined : JOURNAL_VERSION;
   const line = JSON.stringify({ ts: new Date().toISOString(), ...record, v });
   const journal = journalFilePath(dataDir);
-  try {
-    fs.appendFileSync(guard.assert(journal), line + '\n', 'utf8');
-  } catch {
-    fs.mkdirSync(dataDir, { recursive: true });
-    fs.appendFileSync(guard.assert(journal), line + '\n', 'utf8');
-  }
-  try {
-    saveJson(guard, profileFilePath(dataDir), doc);
-  } catch (e) {
-    // Stable metadata only — never entry content, never chat text.
-    const entry = {
-      event: 'profile_projection_write_failed',
-      runId: record.runId,
-      error: String(e).slice(0, 160),
-      journalAppended: true,
-    };
-    if (opts?.onProjectionError) {
+  // The lock file lives next to the journal, so the directory has to exist
+  // before the first acquisition (first run, empty dataDir).
+  fs.mkdirSync(dataDir, { recursive: true });
+  // ONE lock for the WHOLE commit: journal append → profile projection →
+  // project projection. A lock timeout means the AUTHORITATIVE write did not
+  // happen, so it propagates as FileLockTimeoutError (fail-closed, HB-03) —
+  // never "waited it out, then wrote anyway".
+  return withFileLock(
+    journal,
+    (): PersistWithJournalResult => {
+      // 1) Authority first: a journal failure throws and leaves NO projection
+      //    behind, so a torn commit can never look successful.
+      writeJournalLine(guard, journal, line);
+      // 2) Derived views after: a failure here audits and returns — it must
+      //    never block a beat.
       try {
-        opts.onProjectionError(entry);
-      } catch { /* an audit sink must never break a beat */ }
-    } else {
-      appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), entry);
-    }
-    return { journalAppended: true, projectionWritten: false, projectsProjectionWritten: false };
-  }
-  return {
-    journalAppended: true,
-    projectionWritten: true,
-    projectsProjectionWritten: writeProjectsProjection(guard, dataDir, record, opts?.onProjectionError),
-  };
+        saveJson(guard, profileFilePath(dataDir), doc);
+      } catch (e) {
+        // Stable metadata only — never entry content, never chat text.
+        const entry = {
+          event: 'profile_projection_write_failed',
+          runId: record.runId,
+          error: String(e).slice(0, 160),
+          journalAppended: true,
+        };
+        if (opts?.onProjectionError) {
+          try {
+            opts.onProjectionError(entry);
+          } catch { /* an audit sink must never break a beat */ }
+        } else {
+          appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), entry);
+        }
+        return { journalAppended: true, projectionWritten: false, projectsProjectionWritten: false };
+      }
+      return {
+        journalAppended: true,
+        projectionWritten: true,
+        projectsProjectionWritten: writeProjectsProjectionUnlocked(guard, dataDir, record, opts?.onProjectionError),
+      };
+    },
+    lockOpts(opts?.lockWaitMs),
+  );
 }
 
 /**
@@ -646,8 +766,11 @@ export function persistWithJournal(
  *  - ANY failure is swallowed and audited; a beat must never be blocked by a
  *    derived view. A corrupt/unreadable state file restarts from the empty
  *    state (audited as projects_state_rebuild_pending) before the events land.
+ *
+ *  LOCK: no lock of its own — the only caller is persistWithJournal, which
+ *  already holds the profile write lock for the journal+projections commit.
  */
-function writeProjectsProjection(
+function writeProjectsProjectionUnlocked(
   guard: PathGuard,
   dataDir: string,
   record: Omit<JournalRecord, 'ts'>,
@@ -877,8 +1000,12 @@ function hasProjectState(state: ProjectsState): boolean {
  *
  *  Never throws: the projection is derived, so a failed write is a missed
  *  self-heal, not a failed rebuild — the next successful write or a beat's
- *  syncProjectsState heals it. */
-function rewriteProjectProjection(
+ *  syncProjectsState heals it.
+ *
+ *  LOCK: no lock of its own. Callers either hold the profile write lock
+ *  (rebuildProfile / restoreAt) or wrap the call in tryProfileWriteLock
+ *  (syncProjectsState). Taking it here would self-deadlock the former. */
+function rewriteProjectProjectionUnlocked(
   guard: PathGuard,
   dataDir: string,
   replayed: ProjectsState,
@@ -911,53 +1038,61 @@ export interface RebuildReport {
   projectsSeq?: number;
 }
 
-/** profile rebuild: journal is authoritative; atomic replace; torn tail reported. */
+/** profile rebuild: journal is authoritative; atomic replace; torn tail reported.
+ *  The replay and BOTH projection writes run under the profile write lock: a
+ *  rebuild is a full read-modify-write of the derived view, so an append landing
+ *  between the replay and the write would be silently overwritten by it.
+ *  `--check` only reads, so it takes no lock. */
 export function rebuildProfile(
   guard: PathGuard,
   dataDir: string,
-  opts: { check?: boolean } = {},
+  opts: { check?: boolean; lockWaitMs?: number } = {},
 ): RebuildReport & { diffSummary?: string } {
-  const replayed = replayJournal(guard, dataDir);
-  const target = profileFilePath(dataDir);
-  const diskProjects = loadProjectsState(guard, dataDir);
-  if (opts.check) {
-    const onDisk = loadProfile(guard, target);
-    const profileSame = JSON.stringify(onDisk) === JSON.stringify(replayed.doc);
-    // The project projection is part of "the materialized view": a rebuild must
-    // be able to prove the WHOLE derived state matches the journal, not just
-    // the persona half. Missing file + nothing replayed is still "same".
-    const projectsIssue = projectsDivergence(replayed.projects, diskProjects);
-    const same = profileSame && projectsIssue === null;
+  const run = (): RebuildReport & { diffSummary?: string } => {
+    const replayed = replayJournal(guard, dataDir);
+    const target = profileFilePath(dataDir);
+    const diskProjects = loadProjectsState(guard, dataDir);
+    if (opts.check) {
+      const onDisk = loadProfile(guard, target);
+      const profileSame = JSON.stringify(onDisk) === JSON.stringify(replayed.doc);
+      // The project projection is part of "the materialized view": a rebuild must
+      // be able to prove the WHOLE derived state matches the journal, not just
+      // the persona half. Missing file + nothing replayed is still "same".
+      const projectsIssue = projectsDivergence(replayed.projects, diskProjects);
+      const same = profileSame && projectsIssue === null;
+      return {
+        ok: same,
+        truncatedTail: replayed.truncatedTail,
+        records: replayed.records,
+        wrote: false,
+        diffSummary: !profileSame
+          ? 'materialized view differs from journal replay'
+          : projectsIssue
+            ? `project projection differs from journal replay (${projectsIssue.id})`
+            : 'no diff',
+      };
+    }
+    saveJson(guard, target, replayed.doc);
+    if (replayed.truncatedTail > 0) {
+      // explicit audit: never silently rebuild a view that lost its tail
+      writeText(
+        guard,
+        path.join(dataDir, 'logs', 'rebuild-report.txt'),
+        `rebuild truncated ${replayed.truncatedTail} torn line(s) at journal tail; ${replayed.records} records applied\n`,
+      );
+    }
+    const projects = rewriteProjectProjectionUnlocked(guard, dataDir, replayed.projects, diskProjects);
     return {
-      ok: same,
+      ok: true,
       truncatedTail: replayed.truncatedTail,
       records: replayed.records,
-      wrote: false,
-      diffSummary: !profileSame
-        ? 'materialized view differs from journal replay'
-        : projectsIssue
-          ? `project projection differs from journal replay (${projectsIssue.id})`
-          : 'no diff',
+      wrote: true,
+      projectsWrote: projects.wrote,
+      projectsSeq: replayed.projects.seq,
     };
-  }
-  saveJson(guard, target, replayed.doc);
-  if (replayed.truncatedTail > 0) {
-    // explicit audit: never silently rebuild a view that lost its tail
-    writeText(
-      guard,
-      path.join(dataDir, 'logs', 'rebuild-report.txt'),
-      `rebuild truncated ${replayed.truncatedTail} torn line(s) at journal tail; ${replayed.records} records applied\n`,
-    );
-  }
-  const projects = rewriteProjectProjection(guard, dataDir, replayed.projects, diskProjects);
-  return {
-    ok: true,
-    truncatedTail: replayed.truncatedTail,
-    records: replayed.records,
-    wrote: true,
-    projectsWrote: projects.wrote,
-    projectsSeq: replayed.projects.seq,
   };
+  if (opts.check) return run(); // read-only: nothing to lock
+  return withFileLock(journalFilePath(dataDir), run, lockOpts(opts.lockWaitMs));
 }
 
 // ── point-in-time restore (v2.4.0, dev plan §二3 / §四9-11) ────────────────
@@ -1053,10 +1188,28 @@ function maxRecordTsAtMost(guard: PathGuard, dataDir: string, bound: number): nu
  *  - dry-run → compute + diff only, never touches disk;
  *  - otherwise → back up profile.json to `profile.json.before-restore-<ts>`
  *    (atomic, byte-identical copy) and write the as-of view back.
- *  Throws on an unparseable `iso`. */
-export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: { dryRun?: boolean } = {}): RestoreReport {
+ *  Throws on an unparseable `iso`.
+ *
+ *  A real restore rewrites BOTH projections off one journal read, so it runs
+ *  under the profile write lock: an append landing between the replay and the
+ *  write would otherwise be overwritten by the as-of view. Dry-run writes
+ *  nothing, so it takes no lock. */
+export function restoreAt(
+  guard: PathGuard,
+  dataDir: string,
+  iso: string,
+  opts: { dryRun?: boolean; lockWaitMs?: number } = {},
+): RestoreReport {
   const tMs = Date.parse(iso);
   if (!Number.isFinite(tMs)) throw new Error(`restore: invalid ISO timestamp: ${iso}`);
+  if (opts.dryRun) return restoreAtLocked(guard, dataDir, tMs, true);
+  return withFileLock(journalFilePath(dataDir), () => restoreAtLocked(guard, dataDir, tMs, false), lockOpts(opts.lockWaitMs));
+}
+
+/** Body of restoreAt with the ISO already parsed. The caller holds the profile
+ *  write lock unless `dryRun` — the *Unlocked* projection helper below expects
+ *  it held (the lock is not re-entrant). */
+function restoreAtLocked(guard: PathGuard, dataDir: string, tMs: number, dryRun: boolean): RestoreReport {
   const newest = maxRecordTsAtMost(guard, dataDir, Number.MAX_SAFE_INTEGER);
   const toNow = newest > 0 && tMs >= newest;
   const disk = loadProfile(guard, profileFilePath(dataDir));
@@ -1095,7 +1248,7 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
     toNow,
     diff,
   };
-  if (opts.dryRun) return report;
+  if (dryRun) return report;
 
   const profileAbs = profileFilePath(dataDir);
   let backupPath = '';
@@ -1124,7 +1277,7 @@ export function restoreAt(guard: PathGuard, dataDir: string, iso: string, opts: 
         projectsBackupPath = candidate;
       } catch { /* backup is a courtesy: proceed with the write */ }
     }
-    projectsWrote = rewriteProjectProjection(guard, dataDir, targetProjects, diskProjects).wrote;
+    projectsWrote = rewriteProjectProjectionUnlocked(guard, dataDir, targetProjects, diskProjects).wrote;
   }
   // The marker tells the heal path that this "behind" view is intentional.
   // Now-retires it (the view is current again); a past restore arms it. Both
@@ -1254,6 +1407,7 @@ function reconcileAgainst(
   expected: ProjectsState,
   restoreReason: string | undefined,
   audit: (entry: Record<string, unknown>) => void,
+  lockWaitMs?: number,
 ): ProjectsSyncReport {
   const seqReplay = expected.seq;
   const seqDisk = disk.exists && disk.ok ? disk.state.seq : undefined;
@@ -1272,7 +1426,19 @@ function reconcileAgainst(
   // The projection is now known to be missing/broken/stale, so the write is
   // unconditional — hasProjectState's 'nothing to say' rule must not veto a
   // heal that was explicitly requested by a file being there.
-  const written = rewriteProjectProjection(guard, dataDir, expected, { ...disk, exists: true });
+  //
+  // A heal is a DERIVED write, so a busy lock degrades to a skip (audited by
+  // tryProfileWriteLock as profile_write_locked_out): the next beat revisits
+  // it. Writing anyway after the timeout would be the unlock that file-lock.ts
+  // HB-03 removed.
+  const written = tryProfileWriteLock(guard, dataDir, () => rewriteProjectProjectionUnlocked(guard, dataDir, expected, { ...disk, exists: true }), {
+    reason: 'projects projection heal',
+    waitMs: lockWaitMs,
+  });
+  if (written === null) {
+    audit({ event: 'projects_state_reconciled', action: 'failed', ...watermarks, reason: 'locked out' });
+    return { action: 'failed', ...watermarks, reason: 'locked out' };
+  }
   if (!written.wrote) {
     audit({ event: 'projects_state_reconciled', action: 'failed', ...watermarks, reason: 'write failed' });
     return { action: 'failed', ...watermarks, reason: 'write failed' };
@@ -1300,7 +1466,7 @@ function reconcileAgainst(
 export function syncProjectsState(
   guard: PathGuard,
   dataDir: string,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; lockWaitMs?: number } = {},
 ): ProjectsSyncReport {
   const audit = (entry: Record<string, unknown>): void => {
     try {
@@ -1327,12 +1493,12 @@ export function syncProjectsState(
       // while new work keeps landing. force skips this entirely.
       const restored = restoreInEffect(guard, dataDir);
       if (restored) {
-        return reconcileAgainst(guard, dataDir, disk, restored.projects, 'restore in effect', audit);
+        return reconcileAgainst(guard, dataDir, disk, restored.projects, 'restore in effect', audit, opts.lockWaitMs);
       }
     }
 
     const replayed = replayJournal(guard, dataDir);
-    return reconcileAgainst(guard, dataDir, disk, replayed.projects, undefined, audit);
+    return reconcileAgainst(guard, dataDir, disk, replayed.projects, undefined, audit, opts.lockWaitMs);
   } catch (e) {
     const reason = String(e).slice(0, 160);
     audit({ event: 'projects_state_reconciled', action: 'failed', reason });
@@ -1376,7 +1542,16 @@ const WIPE_PATTERNS: RegExp[] = [
 
 /** Delete every file the profile can be rebuilt from; returns what was removed
  *  (relative to dataDir, sorted per family). */
-export function wipeProfile(guard: PathGuard, dataDir: string): string[] {
+export function wipeProfile(guard: PathGuard, dataDir: string, opts: { lockWaitMs?: number } = {}): string[] {
+  // Wiping touches the same 三件套: hold the profile lock so a beat mid-commit
+  // cannot recreate the journal/projections the user just asked to forget, and
+  // no projection gets written against a half-deleted set.
+  if (!fs.existsSync(guard.assert(dataDir))) return [];
+  return withFileLock(journalFilePath(dataDir), () => wipeProfileLocked(guard, dataDir), lockOpts(opts.lockWaitMs));
+}
+
+/** Body of wipeProfile; the caller holds the profile write lock. */
+function wipeProfileLocked(guard: PathGuard, dataDir: string): string[] {
   const removed: string[] = [];
   for (const f of WIPE_FILES) {
     const abs = guard.assert(path.join(dataDir, f));
