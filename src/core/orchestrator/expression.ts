@@ -11,13 +11,13 @@
 
 import type { AgentCancelCause, BeatContext } from './types.js';
 import { throwIfAborted } from './abort.js';
-import { noteBeat, readLastExclude, writeBeatState } from './home/beat-state.js';
+import { ledgerDoneHintTextKey, noteBeat, readBeatState, readLastExclude, writeBeatState } from './home/beat-state.js';
 import { deliverPackage } from './delivery.js';
 import { agentTurn, nativeVisionTurn, IDLE_WAIT_TIMEOUT_MS } from './turn.js';
 import { assembleCandidates, buildRuminationPrompt, type MaterialInput } from '../material.js';
 import { getRuntime } from '../runtime.js';
 import { runGate } from '../../gate/gate.js';
-import { scanPending, ledgerFilePath } from '../../ledger/ledger.js';
+import { ledgerDoneFilePath, ledgerDoneStampMs, ledgerFilePath, recentDone, scanPending, type LedgerEntry } from '../../ledger/ledger.js';
 import { buildDigest, profileTopicEntries } from '../../profile/digest.js';
 import { loadProfile, profileFilePath } from '../../profile/store.js';
 import { readScreenJson } from '../../screen/screenpulse.js';
@@ -49,6 +49,92 @@ export function parseJsonBlock(raw: string): unknown {
     }
   }
   throw new Error(text.includes('{') ? 'unparseable JSON object in model output' : 'no JSON object in model output');
+}
+
+/** 批次9/s2: one hint line's cap, in CODEPOINTS (whole line, including the
+ *  `- ` bullet and the stamp) — a hint is a nudge, not a re-read of the book. */
+export const LEDGER_DONE_HINT_LINE_MAX = 30;
+/** The whole block's cap, in codepoints (sum of lines + the newline separators). */
+export const LEDGER_DONE_HINT_MAX = 120;
+/** How far BEFORE the watermark the scan reaches. markDone stamps rows in whole
+ *  minutes while the watermark is a precise instant, so a row completed later in the
+ *  same minute as the last beat lands up to 59s EARLIER than the watermark. Without
+ *  this slack such a row would never satisfy t > sinceMs and would be lost forever;
+ *  it is picked up here instead and de-duplicated by TEXT (see below). 60s covers
+ *  the truncation exactly. */
+export const LEDGER_DONE_HINT_SLACK_MS = 60_000;
+/** Scan cap: how many candidates one beat reads at most. It must cover EVERY entry a
+ *  single slack window can hold, otherwise the oldest of them fall out of the read itself
+ *  (recentDone returns the newest N) and are lost without ever being seen. 12 lines is a
+ *  generous ceiling for one minute of completions. */
+export const LEDGER_DONE_HINT_SCAN_MAX = 12;
+/** 一跳最多提示几条：提示是「接着说一句」，不是补账；剩下的下一跳接着提示。 */
+export const LEDGER_DONE_HINT_PER_BEAT = 2;
+
+/** One rendered hint line (`- 正文（日期 勾掉）`). */
+function ledgerDoneHintLine(e: LedgerEntry): string {
+  return '- ' + e.text + '（' + e.date + ' 勾掉）';
+}
+
+/** What one beat does with the candidates it read. */
+export interface LedgerDoneHintPlan {
+  /** 真正进提示词的条目（≤ PER_BEAT，时间正序：先补最早的）。 */
+  shown: LedgerEntry[];
+  /** 永久不可展示的条目（整行超 LINE_MAX）：一次性记为已处理，不必每跳重试。 */
+  dropped: LedgerEntry[];
+  /** 还能展示、但本跳没轮到的候选：水位不许越过它们（留到下一跳）。 */
+  pending: LedgerEntry[];
+  /** 渲染好的块；一条都没进 → null（整节消失，老路径字节不变）。 */
+  block: string | null;
+}
+
+/** 拼块：把选定的条目渲染成提示词里那几行。「选条」与「拼块」分开：选条结果同时
+ *  供渲染与记账——a2 的丢条就是因为记账记的是整个窗口、渲染只取前两条。 */
+export function renderLedgerDoneHint(entries: LedgerEntry[]): string | null {
+  return entries.length === 0 ? null : entries.map(ledgerDoneHintLine).join('\n');
+}
+
+/** 「选条 + 拼块」的单一实现：给定的顺序就是展示顺序，最多 maxLines 条。
+ *  整行超 LINE_MAX 的一律 **整条丢**（不截半句），并单独归到 dropped：它永远展示
+ *  不出来，但也不能每跳重试，所以调用方会把它记进去重表。一行都放不下 → null。 */
+function packLedgerDoneHint(entries: LedgerEntry[], maxLines: number): LedgerDoneHintPlan {
+  const shown: LedgerEntry[] = [];
+  const dropped: LedgerEntry[] = [];
+  const pending: LedgerEntry[] = [];
+  let used = 0;
+  for (const e of entries) {
+    const line = ledgerDoneHintLine(e);
+    const len = [...line].length;
+    if (len > LEDGER_DONE_HINT_LINE_MAX) { dropped.push(e); continue; }
+    if (shown.length >= maxLines) { pending.push(e); continue; }
+    const cost = shown.length === 0 ? len : len + 1; // +1 for the newline separator
+    if (used + cost > LEDGER_DONE_HINT_MAX) { pending.push(e); continue; }
+    shown.push(e);
+    used += cost;
+  }
+  return { shown, dropped, pending, block: renderLedgerDoneHint(shown) };
+}
+
+/** 兼容入口（既有单测 / 纯拼块规则）：按给定顺序、不设条数上限地打包。 */
+export function buildLedgerDoneHint(entries: LedgerEntry[]): string | null {
+  return packLedgerDoneHint(entries, Number.POSITIVE_INFINITY).block;
+}
+
+/** 一跳的选条：**时间正序**（旧 → 新）挑，最多 PER_BEAT 条。
+ *
+ *  为什么必须正序：水位只能推进到「本轮最后一条真正展示的条目」的时间戳（R3b），
+ *  还没轮到的候选必须严格晚于水位，下一跳的 t > since 才捞得到它们。若先展示最新的
+ *  两条、水位落在旧的那条上，比它更旧的候选就被永久过滤掉了——这正是 a2 的丢条。 */
+export function planLedgerDoneHint(entries: LedgerEntry[]): LedgerDoneHintPlan {
+  return packLedgerDoneHint([...entries].reverse(), LEDGER_DONE_HINT_PER_BEAT);
+}
+
+/** ISO → epoch ms; undefined / unparseable → null (a missing watermark means
+ *  "don't echo history": the caller then snaps `since` to this beat's now). */
+function toMs(iso: string | undefined): number | null {
+  if (typeof iso !== 'string') return null;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? t : null;
 }
 
 /** ③ 闸门 → ④ Digest → ⑤ 决策（引擎室）→ ⑥ 表达（投递目标会话出声）→ ⑦ 留痕
@@ -158,6 +244,35 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   const seedsTop = offered.map((s) => `${s.id}: ${s.text.slice(0, 50)}`).join('\n');
   const staleLedger = scanPending(guard, ledgerFilePath(paths.dataDir), now).slice(0, 5)
     .map((e) => `- ${e.text}（${e.date}）`).join('\n');
+  // 批次9/s2（DESIGN-NEXT §8 批次4 第3条）：勾掉一条账本 → 下一跳备料里提示一次。
+  // 水位 = gate.json 的 lastLedgerDoneHintAt（上一跳提示到哪一刻）；缺失时 since 取
+  // 本跳 now，不回显历史。整段 fail-open：读不到归档 / 水位坏了都只是「本跳没有提示」，
+  // 绝不因此沉默、报错或改变闸门结论。
+  // 硬不变量：这条通路只读 ledger-done.md、只往提示词里塞几行——不写 projects-state.json、
+  // 不写 journal、不产生任何 CLOSE/WAKE 事件。结案权限永远在面板/RPC/陪伴会话工具那边。
+  let recentLedgerDone: string | null = null;
+  let ledgerHintPlan: LedgerDoneHintPlan | null = null;
+  let hintSeenBefore: string[] = [];
+  try {
+    const state = readBeatState(guard, paths);
+    const hintAt = toMs(state.lastLedgerDoneHintAt);
+    const seen = state.lastLedgerDoneHintTexts ?? [];
+    hintSeenBefore = seen;
+    // 没有水位 = 不回显历史：since 取 now 且不回退（首次运行不该把旧完成翻出来）。
+    const scanFrom = hintAt === null ? now : hintAt - LEDGER_DONE_HINT_SLACK_MS;
+    // 去重按**归一化键**比：写入侧截到 TEXT_MAX 码点，这里必须用同一个键，
+    // 否则超长文本永远比不中 → 每跳重试。
+    const window = recentDone(guard, ledgerDoneFilePath(paths.dataDir), scanFrom, LEDGER_DONE_HINT_SCAN_MAX, now)
+      .filter((e) => {
+        const key = ledgerDoneHintTextKey(e.text);
+        return key === null || !seen.includes(key);
+      });
+    ledgerHintPlan = planLedgerDoneHint(window);
+    recentLedgerDone = ledgerHintPlan.block;
+  } catch {
+    recentLedgerDone = null;
+    ledgerHintPlan = null;
+  }
 
   // ⑤a 反刍备料（2026-09-16 改版）：引擎室只备料，不决定说不说。
   // 从素材池候选里挑 ≤3 条；D23 已简化（2026-11-08，账本 #7f7603）：JSON 只剩
@@ -186,7 +301,44 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
     // 条件展开（而不是传 undefined）：老路径的字节流必须与 8b 之前完全一致。
     ...(boundary.length > 0 ? { boundary } : {}),
     ...(styleHint !== null ? { styleHint } : {}),
+    ...(recentLedgerDone !== null ? { recentLedgerDone } : {}),
   });
+  // 水位推进：拿到 ruminationPrompt 就算「本跳提示过了」，不必等模型返回——
+  // 决策轮超时 / 被取消时再推进也不会重现旧完成（提示只为「接着说一句」，不是账）。
+  // 写失败照旧吞掉：提示是锦上添花，绝不阻断心跳。
+  try {
+    // 记账与水位（a3 的关键改动）：
+    //   · 记账只收「本轮真正进块」的 + 「整行超长、永久不可展示」的——收整个窗口就会
+    //     把没展示的条目也标成已提示（a2 的 G1：同分钟第 3 条起永久丢失）；
+    //   · 水位只推进到「本轮最后一条真正展示的条目」的时间戳；一条都没展示就不推进。
+    //     剩下的候选比水位新，下一跳照样捞得到，靠文本去重跳过已展示的，直到窗口清空。
+    //     **不许用 now 硬推**——那就是 a2 丢 3 条起的根因。
+    //   · 永远不收未展示的条目，也永远不写空表：本跳没有可记的东西就整个不动，
+    //     旧表原样留着（清掉会让同分钟的旧行下一跳重播）。
+    const shown = ledgerHintPlan?.shown ?? [];
+    const dropped = ledgerHintPlan?.dropped ?? [];
+    const fresh = [...shown, ...dropped]
+      .map((e) => ledgerDoneHintTextKey(e.text))
+      .filter((k): k is string => k !== null);
+    if (fresh.length > 0) {
+      const merged = [...fresh.filter((k) => !hintSeenBefore.includes(k)), ...hintSeenBefore];
+      const patch: { lastLedgerDoneHintAt?: string; lastLedgerDoneHintTexts: string[] } = {
+        lastLedgerDoneHintTexts: merged,
+      };
+      const pending = ledgerHintPlan?.pending ?? [];
+      if (pending.length === 0) {
+        // 窗口已经清空（没有「能展示但没轮到」的候选）：推进到 now，下一跳不再回扫。
+        // 记进去重表的那些键足够挡住同分钟窗口里的重复。
+        patch.lastLedgerDoneHintAt = new Date(now).toISOString();
+      } else if (shown.length > 0) {
+        // 还有欠账：水位只推进到本轮最后一条**真正展示**的条目（选条按时间正序，
+        // shown 的最后一条就是它）。一条都没展示就一个字都不写（保持旧水位）。
+        const stamp = ledgerDoneStampMs(shown[shown.length - 1]!);
+        if (stamp !== null) patch.lastLedgerDoneHintAt = new Date(stamp).toISOString();
+      }
+      writeBeatState(guard, paths, patch);
+    }
+  } catch { /* fail-open: 下一跳可能再提示一次，方向安全 */ }
   const raw = await (async () => {
     try {
       return await agentTurn(bc.deps, bc.agent!, ruminationPrompt, 'decision', IDLE_WAIT_TIMEOUT_MS, bc.signal);
