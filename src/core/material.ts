@@ -529,6 +529,9 @@ export function buildRuminationPrompt(input: {
   boundary?: string[];
   /** 8b/s1（可选）：上一跳 exclude 派生的一句风格提示。null/空白 → 整节不出现。 */
   styleHint?: string | null;
+  /** 批次9/s2（可选）：刚勾掉的账本条目，已拼成 `- <text>（<date> 勾掉）` 行
+   *  （多条用 \n 连接，由 buildLedgerDoneHint 负责长度裁剪）。null/空白 → 整节不出现。 */
+  recentLedgerDone?: string | null;
 }): string {
   const max = input.max ?? 3;
   // 8b/s1: 两条新参数都是「有才出现」的节——空/未传时整节不存在（连标题都不出）。
@@ -539,6 +542,11 @@ export function buildRuminationPrompt(input: {
     : [];
   const styleHint = typeof input.styleHint === 'string' && input.styleHint.trim().length > 0
     ? input.styleHint.trim()
+    : null;
+  // 批次9/s2: 与 boundary/styleHint 同款条件展开——空/null 时整节（连标题）都不存在，
+  // 于是老路径的提示词字节流一字不差。
+  const recentLedgerDone = typeof input.recentLedgerDone === 'string' && input.recentLedgerDone.trim().length > 0
+    ? input.recentLedgerDone.trim()
     : null;
   const lines = [
     '这是心跳轮次的反刍备料环节:从候选素材里挑(最多 ' + max + ' 条),选出最想说的几条。',
@@ -558,6 +566,16 @@ export function buildRuminationPrompt(input: {
     '## 画像话题', input.digestTopic,
     '## 账本待跟进', input.staleLedger || '(空)',
   );
+  // 批次9/s2: 「账本刚完成」紧跟「账本待跟进」之后、沟通边界之前——未完成项与
+  // 刚完成项读在一起，模型才知道哪件事已经翻篇了。固定说明句逐字钉在测试里：
+  // 这条通路只提示，结案权限永远在面板 / RPC / 陪伴会话工具那边。
+  if (recentLedgerDone !== null) {
+    lines.push(
+      '## 账本刚完成',
+      '（只是提示：不要因此判定项目结案；想结案先问他本人。）',
+      recentLedgerDone,
+    );
+  }
   // 8b/s1: 边界节在候选节之前（候选还在后面，模型先读约束再挑）。
   if (boundary.length > 0) {
     lines.push(

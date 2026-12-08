@@ -376,6 +376,67 @@ export function markDone(
   });
 }
 
+/** 批次9/s2 (DESIGN-NEXT §8 批次4 第3条): the completions that landed AFTER
+ *  `sinceMs` — the data source of the cross-beat "你刚勾掉一件事" hint.
+ *
+ *  Reads the ARCHIVE (ledger-done.md) through the same parser as the book, then
+ *  re-derives each row's stamp in LOCAL time: markDone stamped the row with a
+ *  `new Date(now)` local rendering, so the local component constructor is the
+ *  only faithful inverse. `Date.parse` would re-read the same "12:00" through
+ *  this process's zone; the neighbouring completionStamp() deliberately compares
+ *  in a timezone-free wall space instead — right for ordering two rows, NOT
+ *  comparable with an epoch-ms watermark.
+ *
+ *  Contract: strictly `t > sinceMs` (the instant already shown must not repeat),
+ *  newest first, at most `limit` rows. Rows whose stamp is not a real local
+ *  timestamp are skipped, and so is a row stamped AFTER `now` (hand edit, clock
+ *  skew or a timezone re-render) — one 2099 stamp would otherwise sit in the hint
+ *  forever. Never throws: an unreadable archive reads as "nothing new" (the hint
+ *  is a nicety, never a reason for a beat to fail).
+ *
+ *  Only the LEDGER archive is in scope; corrections-done.md has the same format
+ *  but belongs to the 错题本, and nothing here asks about that book. */
+export function recentDone(
+  guard: PathGuard,
+  doneFile: string,
+  sinceMs: number,
+  limit = 2,
+  now = Date.now(),
+): LedgerEntry[] {
+  let entries: LedgerEntry[] = [];
+  try {
+    entries = readLedger(guard, doneFile, LEDGER_DONE_HEADER).entries;
+  } catch {
+    return [];
+  }
+  const stamped: { entry: LedgerEntry; t: number }[] = [];
+  for (const e of entries) {
+    if (e.status !== 'done') continue;
+    const t = ledgerDoneStampMs(e);
+    if (t === null || t <= sinceMs || t > now) continue;
+    stamped.push({ entry: e, t });
+  }
+  // Native sort is stable: two rows in the same minute keep their archive order.
+  stamped.sort((a, b) => b.t - a.t);
+  return stamped.slice(0, Math.max(0, Math.floor(limit))).map((x) => x.entry);
+}
+
+/** "YYYY-MM-DD" + "HH:MM" (the parser's fixed shape) → epoch ms in this
+ *  process's local zone. Null when the components are not a real local
+ *  timestamp: constructing Feb 30 silently normalizes to Mar 2, so the result is
+ *  compared back against the input components instead of trusting the Date. */
+/** 条目时间戳 → epoch ms（本地口径）。导出给水位推进用：水位必须与 recentDone
+ *  的过滤口径完全一致，否则「最后一条展示的条目」算出来的水位会偏。 */
+export function ledgerDoneStampMs(e: LedgerEntry): number | null {
+  const [y, mo, d] = e.date.split('-').map(Number);
+  const [h, mi] = e.time.split(':').map(Number);
+  if (![y, mo, d, h, mi].every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+  const dt = new Date(y!, mo! - 1, d!, h!, mi!, 0, 0);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo! - 1 || dt.getDate() !== d
+    || dt.getHours() !== h || dt.getMinutes() !== mi) return null;
+  return dt.getTime();
+}
+
 /** Open items for the reflection digest (§7.6 账本待办). */
 export function scanPending(guard: PathGuard, file: string, now = Date.now()): LedgerEntry[] {
   const { entries } = readLedger(guard, file);
