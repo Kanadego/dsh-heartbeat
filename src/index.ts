@@ -39,6 +39,13 @@ import { buildExcerptTool } from './excerpt/tool.js';
 import { excerptFilePath } from './excerpt/excerpt.js';
 import { buildProjectsTool, isProjectsHomeSession } from './profile/projects-tool.js';
 import { startBilibiliSource } from './sources/bilibili.js';
+// v2.5.0（DSH 0.2.3-alpha.3）：宿主 tools 服务的能力探测。a3 的 register 只收
+// 一个参数、多传的第二个参数会被静默忽略（不抛错），所以「options 支不支持」
+// 只能靠能力指纹判定，不能靠 try/catch 探测。
+import {
+  executeToolRegistration,
+  registerPersonToolsFallback,
+} from './host/tools-compat.js';
 
 export const name = 'heartbeat';
 
@@ -299,24 +306,10 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
           },
         };
         const defs = createProfileTools({ guard, dataDir: paths.dataDir, policy, getNow: () => Date.now(), ...gate });
-        let whenUsed = true;
-        for (const def of defs) {
-          const name = (def as { name?: string }).name ?? 'person';
-          try {
-            tools.register(def, { when: homeOnly });
-          } catch {
-            // Old host without ToolRegistrationOptions: register plainly; the
-            // tool's execute-time gate enforces the same boundary (P0-3 模式).
-            whenUsed = false;
-            try {
-              tools.register(def);
-              audit({ event: 'person_tool_when_unsupported', tool: name, reason: why });
-            } catch (e2) {
-              audit({ event: 'person_tool_register_failed', tool: name, error: String(e2).slice(0, 160) });
-            }
-          }
-        }
-        audit({ event: 'person_tool_registered', mode: whenUsed ? 'global-when' : 'global-gate', registered: true, reason: why });
+        // v2.5.0 a3 兼容：注册循环与 mode 判定搬进 tools-compat 的
+        // registerPersonToolsFallback（同一段代码，行为逐字不变，只是变得
+        // 可测——a3 上 auditor 里 mode 的真值必须能被断言，不能只看源码文本）。
+        registerPersonToolsFallback(tools, defs, homeOnly, why, audit);
       } catch (e) {
         audit({ event: 'person_tool_register_failed', error: String(e).slice(0, 160) });
       }
@@ -654,20 +647,12 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
         const tools = (scoped as {
           tools?: { register(definition: unknown, options?: { when?: (context: unknown) => boolean }): () => void };
         }).tools;
-        if (!tools || typeof tools.register !== 'function') throw new Error('ToolRuntime.register unavailable on this host');
-        if (when) {
-          try {
-            tools.register(build(), { when });
-          } catch {
-            // Old host without ToolRegistrationOptions: register plainly; the
-            // tool's execute-time check enforces the same gate.
-            tools.register(build());
-            audit({ event: `${name}_tool_when_unsupported` });
-          }
-        } else {
-          tools.register(build());
-        }
-        audit({ event: `${name}_tool_registered` });
+        // v2.5.0 a3：判据改成能力指纹（有 schemas = rc5 = 吃 options）。
+        // 老写法靠「多传参数会不会抛错」探测，a3 上第二个参数被静默忽略、
+        // 不抛错 → `when` 无声消失。分支与审计顺序搬进 tools-compat 的
+        // executeToolRegistration（同一段代码，只是变得可测）；外层 catch
+        // 仍在这里落 `${name}_tool_register_failed`。
+        executeToolRegistration(tools, { name, build, when }, audit);
       } catch (e) {
         audit({ event: `${name}_tool_register_failed`, error: String(e).slice(0, 160) });
       }
