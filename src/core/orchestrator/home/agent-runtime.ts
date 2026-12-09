@@ -5,8 +5,9 @@
 // used to be module state in src/core/orchestrator.ts. Moved verbatim.
 //
 // Leaf module: it may import node:fs and ../../audit-log.js, ../abort.js,
-// ../session-view.js, ./beat-state.js, ./person-tools.js plus the type layer —
-// never orchestrator.ts and never another orchestrator submodule.
+// ../session-view.js, ./beat-state.js, ./person-tools.js, the pure
+// ../../../host/tools-compat.js layer plus the type layer — never orchestrator.ts
+// and never another orchestrator submodule.
 // orchestrator.ts imports what it still uses and re-exports the public names so
 // the 30 external import sites keep resolving unchanged and the runtime export
 // surface stays identical. The four accessors at the bottom are internal only
@@ -31,6 +32,9 @@ import {
 } from '../session-view.js';
 import { gateFilePath, homeSessionId, readBeatState, writeBeatState } from './beat-state.js';
 import { attachPersonTools, detachEngineRoomPersonTools, ENGINE_ROOM_EXTRA_TOOLS } from './person-tools.js';
+// v2.5.0（DSH 0.2.3-alpha.3）：宿主 tools 服务的读取/能力探测收在一层纯函数里。
+// rc5 走 schemas()、a3 走 getAll()，这里只 import 纯函数，不 import dsh 包。
+import { detectToolsApi, listVisibleToolNames, listVisibleTools } from '../../../host/tools-compat.js';
 
 // The cached home agent (batch 3 / D6). Only this declaration line moved: the
 // `persisted singletons across beats and boots` comment stays in orchestrator.ts,
@@ -173,26 +177,51 @@ export function pinEngineRoomTools(
   deps: OrchestratorDeps,
   agentCtx: { get(name: string): unknown },
   notes: string[],
+  // R17：读名函数留一个测试可注入的缝——兼容层现在对任何宿主形状都
+  // fail-open，正常宿主已经不可能让 listVisibleToolNames 抛错，于是下面
+  // 那层 try/catch 在真实调用路径上不可达、也就无法用行为断言证明它活着。
+  // 默认值就是生产用的那个实现，生产调用方（makeHomeSetup / rotateHome）
+  // 一律不传第四个参数，行为逐字不变。
+  readNames: (tools: unknown) => string[] = listVisibleToolNames,
 ): void {
   // ── Runtime belt-and-braces (requirement 8, model side) ──────────────
   // The preset is structural; this is the explicit allow-list. bash / fs /
   // edit / subagent rows are absent from the preset already, so a failure
   // here is a degraded-but-safe outcome, not a hole.
   const tools = agentCtx.get('tools') as
-    | { restrict?(filter: { allow: string[] }): unknown; schemas?(scope?: unknown): { name?: string }[] }
+    | {
+        restrict?(filter: { allow: string[] }): unknown;
+        // rc5 的读法；a3 只有 getAll（见 ../../../host/tools-compat.ts）。
+        schemas?(scope?: unknown): { name?: string }[];
+        getAll?(scope?: unknown): readonly unknown[];
+      }
     | undefined;
-  if (typeof tools?.restrict !== 'function') {
+  // R21：这一次属性读也要 fail-open。宿主把 tools 服务换成 getter / Proxy
+  // 时，`tools?.restrict` 本身就会抛；本函数从 makeHomeSetup 里裸调用
+  // （调用点不在任何 try 内），一抛就整体 reject → 引擎室 agent 永远拿不到、
+  // 连 tool_policy 审计都落不下来。读到局部变量后再判 typeof，判不出来就
+  // 记 restrict=no-api 继续往下走（不许整段 return：visibleGlobal= 那行还要落）。
+  let restrictFn: unknown;
+  try {
+    restrictFn = tools?.restrict;
+  } catch {
+    restrictFn = undefined;
+  }
+  if (typeof restrictFn !== 'function') {
     notes.push('restrict=no-api');
   } else {
     // Global-layer names, read once: drives both the allow-list (bili
     // compression tools, config extras) and the diagnostic note.
     let globalNames: string[] = [];
     try {
-      globalNames = (tools.schemas?.() ?? []).map((s) => String(s?.name ?? ''));
-    } catch { /* schemas read is best-effort; allow list falls back to web_search */ }
+      // 无 scope 参数 = GLOBAL 视图（rc5 schemas(scope)->view(scope) 口径；
+      // a3 的 getAll(scope?) 同义）。兼容层本身 fail-open，这里的 try 只是
+      // 第二次保险：读不到就让 allow 名单退回 web_search。
+      globalNames = readNames(tools);
+    } catch { /* visible-tools read is best-effort; allow list falls back to web_search */ }
     const allow = buildEngineRoomAllowList(globalNames, deps.extraTools ?? []);
     try {
-      tools.restrict({ allow });
+      (restrictFn as (filter: { allow: string[] }) => unknown).call(tools, { allow });
       notes.push(`restrict=ok allow=${allow.join('|')}`);
     } catch (e) {
       // Never guess a substitute from the error text. The previous version
@@ -311,18 +340,37 @@ export function makeHomeSetup(deps: OrchestratorDeps): (agentCtx: { get(name: st
       // carries the tool instead of a later addition being deferred forever.
       // Bounded and degrading: a timeout is a note, restrict still runs.
       const tools = agentCtx.get('tools') as
-        | { schemas?(scope?: unknown): { name?: string }[] }
+        | {
+            schemas?(scope?: unknown): { name?: string }[];
+            getAll?(scope?: unknown): readonly unknown[];
+          }
         | undefined;
-      if (typeof tools?.schemas !== 'function') {
+      // v2.5.0 a3 兼容：能不能读可见工具只认「两版都没有读法」这一种情形。
+      // rc5 的轮询/超时语义与 toolsReady=ok/timeout 文案逐字不变；a3 走
+      // getAll 路径时另记一档 toolsReady=compat（纯诊断，控制流不变）。
+      const flavor = detectToolsApi(tools);
+      if (flavor === 'none') {
         notes.push('toolsReady=no-api');
       } else {
         try {
-          const wait = await waitForVisibleTool(() => tools.schemas!(agentCtx) ?? [], 'web_search');
-          notes.push(
-            wait.ready
-              ? `toolsReady=ok(${wait.waitedMs}ms)`
-              : `toolsReady=timeout(${wait.waitedMs}ms saw=${wait.sawNames.slice(0, 5).join(',') || '(empty)'})`,
+          const wait = await waitForVisibleTool(
+            () => listVisibleTools(tools, agentCtx).map((entry) => entry as { name?: string }),
+            'web_search',
           );
+          if (flavor === 'registry-getAll') {
+            // R2（rework a2）：a3 也要能看出等没等、等多久、看见了什么——
+            // 与 rc5 同款诊断（耗时 + 前 5 个名字），只是档名叫 compat。
+            // 等待本身照跑：跳过等待等于把 0.2.2 那个时序守护在 a3 上关掉。
+            notes.push(
+              `toolsReady=compat(${wait.waitedMs}ms saw=${wait.sawNames.slice(0, 5).join(',') || '(empty)'})`,
+            );
+          } else {
+            notes.push(
+              wait.ready
+                ? `toolsReady=ok(${wait.waitedMs}ms)`
+                : `toolsReady=timeout(${wait.waitedMs}ms saw=${wait.sawNames.slice(0, 5).join(',') || '(empty)'})`,
+            );
+          }
         } catch (e) {
           notes.push(`toolsReady=threw(${String(e).slice(0, 120)})`);
         }
@@ -436,7 +484,10 @@ function archiveSessionBestEffort(deps: OrchestratorDeps, sessionId: string, why
  *
  * Best-effort, never fatal: a missing `ctx` or a refused `restrict()` is
  * recorded on the `tool_policy` line (`reuse …`) and the beat goes on. */
-function rePinReusedAgent(deps: OrchestratorDeps, agent: HostAgent): void {
+// 导出仅为测试可见：live-reuse 重挂路径的行为守护（R24）需要直调本函数，
+// 走 ensureAgent 真分支要预置 guard/paths 的 beat-state 与带 ctx 的 agent，
+// 会牵动与本单无关的设施。导出不改变任何行为（模块内调用点照旧）。
+export function rePinReusedAgent(deps: OrchestratorDeps, agent: HostAgent): void {
   const notes: string[] = [];
   const agentCtx = (agent as { ctx?: { get(name: string): unknown } }).ctx;
   if (agentCtx === undefined || typeof agentCtx.get !== 'function') {
