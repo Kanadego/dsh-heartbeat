@@ -1375,6 +1375,8 @@ const LOCALE_NS = "heartbeat";
 					const content = r.content != null && String(r.content) !== "" ? String(r.content) : "—";
 					const status = r.status != null && String(r.status) !== "" ? String(r.status) : "";
 					const canClose = status === "active" || status === "dormant";
+					// 休眠行也要能手动续期（DESIGN-NEXT §9-B9）：文案复用 projects.wake。
+					const canWake = status === "closed" || status === "dormant";
 					const errText = id && actionErr[id] ? actionErr[id] : "";
 					return React.createElement("div", { key: id || "row-" + idx, style: entryBox },
 						React.createElement("div", { style: entryHead },
@@ -1384,12 +1386,12 @@ const LOCALE_NS = "heartbeat";
 							" ",
 							fmtUntil(r.activeUntil)),
 						React.createElement("div", { style: entryBody }, content),
-						canClose || status === "closed" ? React.createElement("div", { style: rowStyle },
+						canClose || canWake ? React.createElement("div", { style: rowStyle },
 							canClose ? React.createElement("button", {
 								style: confirmId === id ? { ...buttonStyle, background: "#e5484d" } : buttonGhost,
 								onClick: () => onCloseClick(r),
 							}, confirmId === id ? L("projects.closeConfirm", { topic }) : t("projects.close")) : null,
-							status === "closed" ? React.createElement("button", {
+							canWake ? React.createElement("button", {
 								style: buttonGhost,
 								onClick: () => onWakeClick(r),
 							}, t("projects.wake")) : null,

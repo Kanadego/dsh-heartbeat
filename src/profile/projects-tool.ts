@@ -1,8 +1,14 @@
 // projects list/close/wake as a MODEL TOOL (批次5 s1, DESIGN-NEXT §8 第211行 /
-// §9-B7 第285行): the COMPANION session can see ongoing projects, close one
-// (写 CLOSE) and wake a closed one (写 WAKE). The engine room never sees this
-// tool (its preset allow-list is a whitelist — agent-runtime.ts:152) and never
-// closes anything (DESIGN-NEXT §9-B7: 引擎室不做结案判定).
+// §9-B7 第285行): the COMPANION session(s) — the targets in
+// data/settings/bindings.json that the heartbeat observes or delivers into —
+// can see ongoing projects, close one (写 CLOSE), wake a closed one (写 WAKE)
+// and refresh a dormant one (写 TOUCH 续期). The ENGINE ROOM never gets this
+// tool: its preset allow-list is a whitelist (agent-runtime.ts:152) AND the
+// gate below rejects homeSessionId outright, even if extraTools forces
+// `projects` into its preset (DESIGN-NEXT §9-B7: 引擎室不做结案判定)。
+// homeSessionId 就是引擎室（agent-runtime.ts:402 rotateHome、person-tool.ts:182
+// 同一把锁）；陪伴会话是 bindings 里的目标（delivery.ts:150 把 home 排除在
+// 投递目标外）——这两把锁以前写反了，别再写回去。
 //
 // Same plain-object registration shape as the excerpt tool (excerpt/tool.ts):
 // no @deepseek-ai/dsh-tools import. Writes go through commitOps — the single
@@ -14,6 +20,7 @@
 import type { PathGuard } from '../core/path-guard.js';
 import type { Policy } from '../config/schema.js';
 import { isSubagentSession } from '../core/session-gate.js';
+import { loadBindings } from '../core/bindings.js';
 import { homeSessionId, type HostSession } from '../core/orchestrator.js';
 import type { WorkspacePaths } from '../core/paths.js';
 import { appendAuditLine } from '../core/audit-log.js';
@@ -36,12 +43,13 @@ export interface ProjectsToolDeps {
    *  ProfileToolDeps, src/profile/person-tool.ts:52). */
   policy: Policy;
   getNow: () => number;
-  /** 执行期门禁（P0-3 模式，同 person-tool isHomeSession）。The tool serves the
-   *  COMPANION session, so the gate is "home session AND not a subagent" —
-   *  NOT the engine room's verdict. Omitted on hosts that cannot resolve a
-   *  session — then a session-less execute keeps working (tests, direct
-   *  callers). */
-  isHomeSession?(session: { id?: string }): boolean;
+  /** 执行期门禁（P0-3 模式，与 person-tool 的执行期检查同构）。The tool serves
+   *  the COMPANION session, so the gate is "a bindings.json target session
+   *  (observe or deliver) AND not a subagent" — NOT the engine room's verdict;
+   *  the engine room (homeSessionId) is rejected even when it is bound.
+   *  Omitted on hosts that cannot resolve a session — then a session-less
+   *  execute keeps working (tests, direct callers). */
+  isCompanionSession?(session: { id?: string }): boolean;
   /** 拒绝时审计（event: 'projects_tool_blocked'）。 */
   onBlocked?(sessionId: string | null): void;
 }
@@ -109,18 +117,24 @@ function rowOf(project: ProjectState, now: number, guard: PathGuard, dataDir: st
   };
 }
 
-/** 门禁判定（注册块 `when` 与执行期 deps.isHomeSession 共用同一条规则，
- *  导出成函数是让门禁可以单测）：home 会话（当前拍所出的会话）且非子代理。
- *  与引擎室的 person 工具相反——本工具是给陪伴会话用的，引擎室反而看不见
+/** 门禁判定（注册块 `when` 与执行期 deps.isCompanionSession 共用同一条
+ *  规则，导出成函数是让门禁可以单测）：该会话是 bindings.json 里的目标
+ *  （observe 或 deliver 任一为 true）且不是子代理。
+ *  额外硬约束：即便 extraTools 把 projects 塞进引擎室的 preset，
+ *  `session.id === homeSessionId` 也一律拒绝——引擎室不得结案或唤醒。
+ *  与引擎室的 person 工具相反：本工具是给陪伴会话用的，引擎室反而看不见
  *  它（preset allow-list 白名单制，agent-runtime.ts:152）。 */
-export function isProjectsHomeSession(
+export function isProjectsCompanionSession(
   guard: PathGuard,
   paths: WorkspacePaths,
   session: { id?: string } | undefined,
 ): boolean {
-  return !!session?.id
-    && session.id === homeSessionId(guard, paths)
-    && !isSubagentSession(session as HostSession);
+  if (!session?.id) return false;
+  // 硬约束先判：homeSessionId 是引擎室，绑定关系再怎么配都不放行。
+  if (session.id === homeSessionId(guard, paths)) return false;
+  if (isSubagentSession(session as HostSession)) return false;
+  return loadBindings(guard, paths.settingsDir).bindings
+    .some((b) => b.sessionId === session.id && (b.observe || b.deliver));
 }
 
 export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
@@ -131,7 +145,8 @@ export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
       '（active 活跃 / dormant 休眠 / closed 已结案，含每条的 activeUntil 与结案信息，' +
       'includeClosed=true 才带已结案的行，limit 默认 20、最多 50）；' +
       'action=close 结案一个项目（id 必填，已结案的重复 close 幂等成功，不改变什么）；' +
-      'action=wake 唤醒一个已结案的项目（id 必填，未结案的项目无需唤醒）。' +
+      'action=wake 唤醒已结案或休眠的项目（id 必填：已结案=撤销结案，休眠=手动续期，' +
+      '活跃=幂等不动）。' +
       '结案与唤醒都会写进项目日志并可在以后回放；时间由系统取，不要自己编时间。',
     parameters: {
       type: 'object',
@@ -172,7 +187,7 @@ export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
       // Execute-time gate (hosts without `when`; P0-3 兜底). A missing session
       // keeps the gate open — direct callers/tests have none.
       const session = (exec as ExecContext | undefined)?.agent?.session;
-      if (deps.isHomeSession && session?.id && !deps.isHomeSession(session)) {
+      if (deps.isCompanionSession && session?.id && !deps.isCompanionSession(session)) {
         try {
           deps.onBlocked?.(session.id);
         } catch { /* audit must never break the tool */ }
@@ -251,18 +266,39 @@ export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
     return { ok: true, changed: true, id, message: `已结案：${id}（closedBy=chat-tool，之后可以用 wake 唤醒）` };
   }
 
-  /** action=wake：只允许唤醒 closedAt 非空的项目；未结案的 id（含投影里
-   *  没有的 id）一律拒绝——WAKE 是把结案撤销，不是续期。 */
+  /** action=wake：三个分支（DESIGN-NEXT §9-B9 手动唤醒）——
+   *  closed → 写 WAKE 撤销结案（行为与旧版一致）；
+   *  dormant → 写一条 hand 来源的 TOUCH 把活跃窗口推后（手动续期）；
+   *  active → 幂等 ok/changed:false，不写事件。
+   *  投影里没有的 id 依旧拒绝：没有可续期的活跃窗口。 */
   function runWake(a: ProjectsToolArgs): unknown {
     const id = clean(a.id);
     if (!id) return fail('wake 需要 id（用 projects list 查）');
     const loaded = loadProjectsState(deps.guard, deps.dataDir);
     if (!loaded.ok) return fail('项目状态读取失败：' + String(loaded.reason ?? 'unreadable'));
     const project = findProject(loaded.state, id);
-    if (!project || project.closedAt === null) {
+    if (!project) {
       return { ok: false, reason: '该项目未结案，无需唤醒' };
     }
     const now = deps.getNow();
+    if (project.closedAt === null) {
+      if (statusOf(project, now, deps.guard, deps.dataDir) === 'active') {
+        return { ok: true, changed: false, id, message: '项目正活跃，无需续期' };
+      }
+      // dormant：手动续期。时间由代码取（getNow），来源固定 hand。
+      const at = new Date(now).toISOString();
+      const refreshed = commitOps(deps.guard, deps.dataDir, [], {
+        runId: RUN_ID,
+        policy: deps.policy,
+        now,
+        projectEvents: [{ type: 'touch', id, touches: [{ source: 'hand', at, ref: 'chat-tool' }] }],
+      });
+      if (refreshed.rejected.length !== 0) {
+        return fail(refreshed.rejected[0]?.reason ?? 'store 拒绝了这条操作');
+      }
+      audit(deps, { event: 'project_refresh', runId: RUN_ID, id, by: 'chat-tool' });
+      return { ok: true, changed: true, id, message: `已续期：${id}（活跃窗口从 ${at} 起重新计算）` };
+    }
     const outcome = commitOps(deps.guard, deps.dataDir, [], {
       runId: RUN_ID,
       policy: deps.policy,

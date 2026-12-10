@@ -37,7 +37,7 @@ import { createProfileTools } from './profile/person-tool.js';
 import { createPersonFallbackGuard } from './profile/fallback-guard.js';
 import { buildExcerptTool } from './excerpt/tool.js';
 import { excerptFilePath } from './excerpt/excerpt.js';
-import { buildProjectsTool, isProjectsHomeSession } from './profile/projects-tool.js';
+import { buildProjectsTool, isProjectsCompanionSession } from './profile/projects-tool.js';
 import { startBilibiliSource } from './sources/bilibili.js';
 // v2.5.0（DSH 0.2.3-alpha.3）：宿主 tools 服务的能力探测。a3 的 register 只收
 // 一个参数、多传的第二个参数会被静默忽略（不抛错），所以「options 支不支持」
@@ -748,12 +748,14 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
   // DESIGN-NEXT §8 (批次5 第 211 行) / §9-B7 (第 285 行)：结案入口之一是陪伴
   // 会话的工具（panel/rpc 在 s2/s3），引擎室不做结案——它的 preset allow-list
   // 是白名单制（buildEngineRoomAllowList，agent-runtime.ts:152），全局新工具
-  // 默认不在名单里，无需改动。每次改变写 CLOSE/WAKE（journal 权威 + 加密投影）。
-  // 2.3.0 P0-3 同款双层门禁：`when` 判「home 会话且非子代理」，老宿主没有
-  // ToolRegistrationOptions 时退化为执行期检查（deps.isHomeSession）。
+  // 默认不在名单里；即便 extraTools 硬塞 projects 进来，门禁也会按
+  // homeSessionId 一律拒绝（isProjectsCompanionSession 的硬约束）。
+  // 每次改变写 CLOSE/WAKE/TOUCH（journal 权威 + 加密投影）。
+  // 2.3.0 P0-3 同款双层门禁：`when` 判「bindings 目标会话且非子代理」，
+  // 老宿主没有 ToolRegistrationOptions 时退化为执行期检查（deps.isCompanionSession）。
   if (config.projectsTool !== false) {
     const projectsAllowed = (session: { id?: string } | undefined): boolean =>
-      isProjectsHomeSession(guard, paths, session);
+      isProjectsCompanionSession(guard, paths, session);
     registerGlobalTool(
       'projects',
       () => buildProjectsTool({
@@ -761,7 +763,7 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
         dataDir: paths.dataDir,
         policy,
         getNow: () => Date.now(),
-        isHomeSession: (session) => projectsAllowed(session),
+        isCompanionSession: (session) => projectsAllowed(session),
         onBlocked: (sessionId) => {
           try {
             appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'projects_tool_blocked', sessionId });

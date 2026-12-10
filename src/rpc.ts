@@ -574,18 +574,33 @@ function buildEndpoints(deps: Omit<RpcDeps, 'ctx'>, isLive: (sessionId: string) 
       if (!entry) return err('not-found', `画像 projects 分区没有这个有效条目：${id}`);
       const target = findProject(loadProjectsState(guard, paths.dataDir).state, id);
       if (!target) return err('not-found', `项目状态里没有这个项目：${id}`);
-      // 只对已结案的项目有效：未结案 → bad-request（幂等面：唤醒一个开着的项目没有意义）。
-      if (!isClosed(target)) return err('bad-request', `项目未结案，无需唤醒：${id}`);
-      const at = new Date().toISOString();
+      const now = Date.now();
+      // 已结案 → 撤销结案（行为与旧版一致）；审计 event 仍为 project_wake。
+      if (isClosed(target)) {
+        const at = new Date(now).toISOString();
+        commitOps(guard, paths.dataDir, [], {
+          runId: 'rpc',
+          policy,
+          now,
+          projectEvents: [{ type: 'wake', id, at }],
+        });
+        appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'project_wake', runId: 'rpc', id, by: 'rpc' });
+        const after = findProject(loadProjectsState(guard, paths.dataDir).state, id);
+        return ok({ id, status: after ? statusOf(after, now, guard, paths.dataDir) : 'active', changed: true });
+      }
+      // 未结案：休眠 → 手动续期（hand 来源 TOUCH，ref=panel）；活跃 → 幂等 ok。
+      if (statusOf(target, now, guard, paths.dataDir) === 'active') {
+        return ok({ id, status: 'active', changed: false });
+      }
+      const at = new Date(now).toISOString();
       commitOps(guard, paths.dataDir, [], {
         runId: 'rpc',
         policy,
-        now: Date.now(),
-        projectEvents: [{ type: 'wake', id, at }],
+        now,
+        projectEvents: [{ type: 'touch', id, touches: [{ source: 'hand', at, ref: 'panel' }] }],
       });
-      appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'project_wake', runId: 'rpc', id, by: 'rpc' });
-      const after = findProject(loadProjectsState(guard, paths.dataDir).state, id);
-      return ok({ id, status: after ? statusOf(after, Date.now(), guard, paths.dataDir) : 'active' });
+      appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), { event: 'project_refresh', runId: 'rpc', id, by: 'rpc' });
+      return ok({ id, status: 'active', changed: true });
     },
     'profile.digest'() {
       const d = buildDigest(guard, paths, policy, {});
