@@ -233,6 +233,35 @@ test('close: 画像 entry 不存在 → ok:false，磁盘不变', async () => {
   assert.deepEqual(snapshot(), before);
 });
 
+test('close: 从未 TOUCH 过的 id（projects-state 无行）→ ok:false，不写 journal/审计，list 仍无该行', async () => {
+  // 只有画像条目，没有 TOUCH —— projects-state 里没有这一行。
+  const id = seedProjectEntry();
+  const before = snapshot();
+  const journalBefore = journalLines();
+  const auditCloseBefore = audit().filter((l) => l.event === 'project_close').length;
+
+  const r = result(await tool.execute({ action: 'close', id }));
+  assert.equal(r.ok, false, '从未 TOUCH 的 id 不能报假成功');
+  assert.match(r.reason ?? '', /project_not_tracked/, 'reason 必须点名 project_not_tracked');
+  assert.match(r.reason ?? '', new RegExp(id), 'reason 必须带上 id');
+
+  // 拒绝即不落盘：journal / profile / projects-state 一个字节都不动。
+  assert.deepEqual(snapshot(), before, '拒绝的 close 不得写 journal / 投影');
+  // 事件链（journal 是权威）里没有该 id 的 close。
+  assert.deepEqual(journalLines(), journalBefore, 'journal 不得追加任何行');
+  assert.ok(
+    !journalLines().some((line) => line.includes('"type":"close"') && line.includes(id)),
+    'journal 不得出现该 id 的 close 事件',
+  );
+  // 审计不得落 project_close。
+  assert.equal(audit().filter((l) => l.event === 'project_close').length, auditCloseBefore, '审计不得落 project_close');
+
+  // list（含已结案）仍然没有这一行：投影没有被凭空造出来。
+  const listed = result(await tool.execute({ action: 'list', includeClosed: true }));
+  assert.equal(listed.ok, true);
+  assert.ok(!(listed.rows ?? []).some((row) => row.id === id), 'list 不得出现从未 TOUCH 的 id');
+});
+
 test('close: validTo 非空（作废条目）→ ok:false，磁盘不变', async () => {
   const id = seedProjectEntry();
   touchProject(id);
