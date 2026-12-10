@@ -1,5 +1,7 @@
 # @kanadego/dsh-heartbeat — Coding Agent 操作索引
 
+> AOCI-CODE 公开格式：https://github.com/aoci-spec/aoci-code
+
 > 本文面向编码 Agent，采用 AOCI-CODE 的 FRAS v2 认知条目写法：F 表示核心职责，R 表示修改时必须一起理解的对象，A 表示稳定外部契约，S 表示不能由前三项推断、但违反会导致错误的高熵约束。
 >
 > 本项目**未接入 AOCI MCP**，因此不要虚构或调用 `aoci_*` 工具。当前代码、测试与机器可执行契约优先于本文；本文负责缩短定位路径，不替代直接源码证据。
@@ -59,7 +61,7 @@
 
 ## 2. 固定契约速查
 
-- 当前包版本：`2.4.0`；Node：`>=22.19.0`；DSH peer：`^0.2.2-rc.1 || ^0.2.3-0`。
+- 当前包版本：`2.5.0`；Node：`>=22.19.0`；DSH peer：`^0.2.2-rc.1 || ^0.2.3-0`。
 - Cordis 入口：`name="heartbeat"`，模块级 `inject=["agents"]`；`settings`、`tools`、`connection`、`agentPresets` 延迟挂载。
 - 数据目录优先级：`HEARTBEAT_DATA_DIR` > `config.dataDir` > `$DSH_HOME/heartbeat-data`；`DSH_HOME` 未设置时回退 `~/.dsh`；显式目录不自动搬迁；旧包内数据搬迁失败时会暂时继续使用原目录。
 - 插件声明 7 个模型工具：日常会话 5 个（`ledger`、`corrections`、`seed_report`、`notepad`、`excerpt`），引擎室 2 个（`person_write`、`person_read`）；实际注册受开关、宿主能力和会话作用域影响。
@@ -99,56 +101,91 @@
 
 ## 4. AOCI FRAS 模块卡
 
-### 4.1 标签约定
+#====dsh-heartbeat-v2 代码索引====
+#Locale: zh-CN
+#Meta: A/B/C/E字典如下；A+B+C+[D]+E为紧凑标签
+#段根: /<repository> 代表本仓库根，不是真实机器路径
+#【系统】dsh-heartbeat 是 Node.js / TypeScript Cordis 插件；模块分层承担入口装配、心跳编排、领域状态、持久化与宿主集成；画像 journal 为逻辑权威，project 状态由 journal 与加密投影协作
+#【整体规范】
+#条目格式: 文件名[标签]: F:功能 | R:关联 | A:接口 | S:信息；单行；四段齐备；无内容用 -
+#F 口径: 一个简短明确的核心功能锚点
+#R 口径: 只列跨文件强关联，使用逗号分隔的 code:<仓库相对路径>；不列工具性依赖
+#A 口径: 只列对外稳定契约、导出符号、命令或端点；内部函数不列
+#S 纪律: 仅写从文件名、标签、F、R、A 推不出且删除会导致修改错误的约束；禁时间、版本与演进叙事
+#【Tag dictionary】
+#A Layer: C-共享基础 E-入口边界 A-应用编排 D-领域逻辑 K-算法计算 M-中间件 P-持久化 I-集成适配 R-运行基础 L-库与SDK F-声明配置 O-运维交付 T-测试验证 S-文档规范 X-开发工具 Z-其他
+#B Domain: G-跨域通用 U-用户交互 B-核心业务 D-数据状态 I-身份权限 N-网络协议 M-消息事件 S-安全隐私 C-配置策略 O-可观测性 R-可靠性恢复 P-性能资源 W-流程调度 A-分析智能 H-硬件设备 L-本地化 V-构建发布 Q-质量保障 E-扩展插件 Z-其他
+#C Importance: 9-最高 8-很高 7-高 5-中 3-辅助
+#E Scale: L-大>400行 M-中200-400行 S-小100-200行 T-微<100行
+#S配额: C9-8≤600 C7-4≤200 C3-1≤50；其余C8/C5每条≤100
+#【标签形态】A+B+C+[D]+E 紧凑连写；E 按 wc -l 行数定档；逗号分隔标签非标
 
-本文保留 AOCI-CODE 的 FRAS 语义、规范关系路径和 S 字段纪律，但把定位标签改成展开名称，避免与 FRAS 字段字母混淆。标签只回答三件事：**属于哪一层、属于哪个领域、修改风险有多高**。
+===/<repository>/===
+client.js[AU8L]: F:渲染七标签原生面板 | R:code:src/rpc.ts,code:scripts/panel-smoke.mjs | A:plugins.bundle.config | S:面板文案以内联 DICT.zh/DICT.en 为准；同时注册短名与 scoped 全名；只读态不得显示兜底默认值；迟到 RPC 不得覆盖新挂载
 
-- **层**：共享基础、应用编排、领域逻辑、持久化、集成适配、运行基础、声明配置、测试验证、文档规范、开发工具。
-- **领域**：跨域通用、用户交互、核心业务、数据状态、网络协议、消息事件、安全隐私、配置策略、可观测性、可靠性恢复、性能资源、流程调度、本地化、构建发布、质量保障、扩展插件。
-- **重要性**：最高、很高、高、中、辅助。
+===/<repository>/src/===
+index.ts[AE8L]: F:装配心跳插件运行时 | R:code:src/core/orchestrator.ts,code:src/rpc.ts,code:src/config/schema.ts,code:src/profile/person-tool.ts | A:Cordis apply,Config,inject | S:仅 agents 是硬注入；settings/tools/connection/agentPresets 延迟挂载；person 工具只在作用域注册失败时回退全局且必须幂等
+rpc.ts[IN7L]: F:暴露面板 JSON-RPC 端点 | R:code:src/index.ts,code:src/core/orchestrator.ts,code:src/config/ui-config.ts,code:src/core/bindings.ts,code:src/cli/bili-login.ts,code:src/weekly/report.ts,code:src/browse/interests-edit.ts | A:POST /api/heartbeat,33 endpoints | S:宿主闸门缺失只开 5 个只读端点；端点表必须无原型链；写入全经 path guard
 
-**不使用规模轴。** 文件行数不代表修改风险；安全边界通过“安全隐私”领域与“很高/最高”重要性表达，避免小文件被误读为不重要。
+===/<repository>/src/core/===
+orchestrator.ts[AW9M]: F:编排心跳单跳与引擎室生命周期 | R:code:src/core/material.ts,code:src/gate/gate.ts,code:src/core/session-gate.ts,code:src/profile/consolidate.ts | A:beat,startOrchestrator,attachPersonTools | S:focus 在单飞锁前短路；token-saver 在维护前短路；旋转拍不表达；confirmSend 必须在投递成功后调用
+material.ts[AD7L]: F:组装素材包并裁决表达事实 | R:code:src/seeds/report.ts,code:src/seeds/pool.ts,code:src/core/orchestrator.ts | A:assembleCandidates,buildMaterialPrompt,deliveryVerdict | S:只有 completed 回合可判事实沉默；报账口径不得覆盖正文事实；B 站素材单包软上限为 2
+session-gate.ts[AS8M]: F:统一会话健康与绑定闸门 | R:code:src/core/archived-sessions.ts,code:src/core/bindings.ts,code:src/core/orchestrator.ts | A:checkSessionGate,gateBoundSession,checkDeliverySession | S:archived/subagent 首次摘绑；broken/unreachable 满 3 拍；缓存命中不得重复审计
+bindings.ts[CS7T]: F:管理会话观察与投递绑定 | R:code:src/core/session-gate.ts,code:src/rpc.ts,code:src/cli/index.ts | A:loadBindings,addBinding,removeBinding | S:RPC 拒绝绑定 home；CLI 当前未拦但投递阶段会过滤；两个 flag 可独立；removeBinding 只改绑定表，RPC/CLI 解绑 home 时另调 resetHomeSession
+paths.ts[CR7S]: F:解析数据目录与包资源路径 | R:code:src/core/data-relocate.ts,code:src/core/path-guard.ts | A:initWorkspace,defaultDataDir,dshHomeDir | S:显式 dataDir 永不自动搬迁；默认数据以包外为优先，搬迁失败时临时回退包内；DSH_HOME 是宿主根的唯一来源
+path-guard.ts[CS8T]: F:限制运行时写入 dataDir | R:code:src/core/paths.ts,code:src/core/atomic-fs.ts | A:createPathGuard,assert | S:所有 dataDir 读写必须过守卫；必须阻止 .. 与 symlink 越界
+atomic-fs.ts[CR7S]: F:提供原子写与安全删除基础 | R:code:src/core/path-guard.ts,code:src/core/file-lock.ts | A:atomicWriteFileSync,shredFileSync | S:临时文件必须与目标同目录；先 flush 再 rename；失败必须保留原件
+preset-definition.ts[FE7S]: F:定义心跳预设与工具边界 | R:code:src/core/orchestrator.ts,code:src/core/preset-install.ts,code:assets/presets/heartbeat/agent.cordis.yml | A:heartbeatPresetDefinition,registerHeartbeatPreset | S:预设无 persona 行；只启用 web_search 与折叠；定义必须与随包资产保持一致；运行时不依赖宿主 preset 包
 
-R 只列修改时必须一起考虑的**重点强关系**，不是完整依赖图；`code:` 表示仓库相对路径。A 字段用逗号分隔稳定契约，不追求穷举内部函数。
+===/<repository>/src/config/===
+schema.ts[FC7S]: F:定义策略形状与运行时校验 | R:code:src/config/load.ts,code:config/policy.json | A:Policy,assertPolicy,deepMerge | S:用户层深度合并；非法配置启动失败关闭；retentionDays 不属于 Policy
+ui-config.ts[FC7T]: F:净化并保存面板运行时配置 | R:code:src/index.ts,code:src/rpc.ts,code:src/core/atomic-fs.ts | A:loadUiConfig,saveUiConfig | S:损坏文件回退空配置；只接受范围内数值与合法引擎值
 
-### 4.2 关键对象条目
+===/<repository>/src/gate/===
+gate.ts[AW7M]: F:执行表达分寸闸门与记账 | R:code:src/gate/busy-rules.ts,code:src/env/envpulse.ts,code:src/screen/screenpulse.ts | A:evaluateGate,canSendLive,confirmSend | S:confirmSend 即使复查拒绝也记账，因为话已投递；失败投递不得调用
 
-```text
-src/index.ts[层=应用编排,域=扩展插件,重要性=很高]: F:装配心跳插件运行时 | R:code:src/core/orchestrator.ts,code:src/rpc.ts,code:src/config/schema.ts,code:src/profile/person-tool.ts | A:Cordis apply,Config,inject | S:仅 agents 是硬注入；settings/tools/connection/agentPresets 延迟挂载；person 工具只在作用域注册失败时回退全局且必须幂等
-src/core/orchestrator.ts[层=应用编排,域=流程调度,重要性=最高]: F:编排心跳单跳与引擎室生命周期 | R:code:src/core/material.ts,code:src/gate/gate.ts,code:src/core/session-gate.ts,code:src/profile/consolidate.ts | A:beat,startOrchestrator,attachPersonTools | S:focus 在单飞锁前短路；token-saver 在维护前短路；旋转拍不表达；confirmSend 必须在投递成功后调用
-src/core/material.ts[层=应用编排,域=数据状态,重要性=高]: F:组装素材包并裁决表达事实 | R:code:src/seeds/report.ts,code:src/seeds/pool.ts,code:src/core/orchestrator.ts | A:assembleCandidates,buildMaterialPrompt,deliveryVerdict | S:只有 completed 回合可判事实沉默；报账口径不得覆盖正文事实；B 站素材单包软上限为 2
-src/core/session-gate.ts[层=应用编排,域=安全隐私,重要性=很高]: F:统一会话健康与绑定闸门 | R:code:src/core/archived-sessions.ts,code:src/core/bindings.ts,code:src/core/orchestrator.ts | A:checkSessionGate,gateBoundSession,checkDeliverySession | S:archived/subagent 首次摘绑；broken/unreachable 满 3 拍；缓存命中不得重复审计
-src/core/bindings.ts[层=共享基础,域=安全隐私,重要性=高]: F:管理会话观察与投递绑定 | R:code:src/core/session-gate.ts,code:src/rpc.ts,code:src/cli/index.ts | A:loadBindings,addBinding,removeBinding | S:RPC 拒绝绑定 home；CLI 当前未拦但投递阶段会过滤；两个 flag 可独立；removeBinding 只改绑定表，RPC/CLI 解绑 home 时另调 resetHomeSession
-src/core/paths.ts[层=共享基础,域=可靠性恢复,重要性=高]: F:解析数据目录与包资源路径 | R:code:src/core/data-relocate.ts,code:src/core/path-guard.ts | A:initWorkspace,defaultDataDir,dshHomeDir | S:显式 dataDir 永不自动搬迁；默认数据以包外为优先，搬迁失败时临时回退包内；DSH_HOME 是宿主根的唯一来源
-src/core/path-guard.ts[层=共享基础,域=安全隐私,重要性=很高]: F:限制运行时写入 dataDir | R:code:src/core/paths.ts,code:src/core/atomic-fs.ts | A:createPathGuard,assert | S:所有 dataDir 读写必须过守卫；必须阻止 .. 与 symlink 越界
-src/core/atomic-fs.ts[层=共享基础,域=可靠性恢复,重要性=高]: F:提供原子写与安全删除基础 | R:code:src/core/path-guard.ts,code:src/core/file-lock.ts | A:atomicWriteFileSync,shredFileSync | S:临时文件必须与目标同目录；先 flush 再 rename；失败必须保留原件
-src/core/preset-definition.ts[层=声明配置,域=扩展插件,重要性=高]: F:定义心跳预设与工具边界 | R:code:src/core/orchestrator.ts,code:src/core/preset-install.ts,code:assets/presets/heartbeat/agent.cordis.yml | A:heartbeatPresetDefinition,registerHeartbeatPreset | S:预设无 persona 行；只启用 web_search 与折叠；定义必须与随包资产保持一致；运行时不依赖宿主 preset 包
-src/config/schema.ts[层=声明配置,域=配置策略,重要性=高]: F:定义策略形状与运行时校验 | R:code:src/config/load.ts,code:config/policy.json | A:Policy,assertPolicy,deepMerge | S:用户层深度合并；非法配置启动失败关闭；retentionDays 不属于 Policy
-src/config/ui-config.ts[层=声明配置,域=配置策略,重要性=高]: F:净化并保存面板运行时配置 | R:code:src/index.ts,code:src/rpc.ts,code:src/core/atomic-fs.ts | A:loadUiConfig,saveUiConfig | S:损坏文件回退空配置；只接受范围内数值与合法引擎值
-src/gate/gate.ts[层=应用编排,域=流程调度,重要性=高]: F:执行表达分寸闸门与记账 | R:code:src/gate/busy-rules.ts,code:src/env/envpulse.ts,code:src/screen/screenpulse.ts | A:evaluateGate,canSendLive,confirmSend | S:confirmSend 即使复查拒绝也记账，因为话已投递；失败投递不得调用
-src/seeds/pool.ts[层=领域逻辑,域=数据状态,重要性=高]: F:管理素材池生命周期与配额 | R:code:src/seeds/report.ts,code:src/core/orchestrator.ts,code:src/sources/bilibili.ts | A:addSeed,loadPool,archiveSeedById,restoreSeed | S:去重包含近 30 天归档且最多 50 条；短文本跳过相似度；B 站来源上限为 6
-src/seeds/report.ts[层=领域逻辑,域=消息事件,重要性=高]: F:接收投递报账并绑定 delivery_id | R:code:src/core/material.ts,code:src/core/file-lock.ts,code:src/core/orchestrator.ts | A:buildSeedReportTool,readSeedReports | S:重复检查与追加同锁；unknown delivery 不回显活编号；silent 收尾只认当前投递
-src/profile/commit.ts[层=持久化,域=数据状态,重要性=高]: F:统一画像写入与审计 | R:code:src/profile/store.ts,code:src/profile/person-tool.ts,code:src/profile/consolidate.ts | A:commitOps | S:每次现读 profile.json；空 ops 只有 age 才写盘；审计只记 op/id/chars
-src/profile/store.ts[层=持久化,域=数据状态,重要性=最高]: F:维护画像投影、流水、重放与恢复 | R:code:src/profile/commit.ts,code:src/profile/snapshot.ts,code:src/profile/types.ts | A:loadProfile,replayJournal,restoreAt,verifyProfile,rebuildProfile | S:journal 是唯一权威；restore 只改投影；verify 差异可能是恢复后的预期状态
-src/profile/snapshot.ts[层=持久化,域=可靠性恢复,重要性=高]: F:折叠 journal 并管理还原点 | R:code:src/profile/store.ts,code:src/profile/commit.ts | A:snapshotProfile,snapshotIfDue,pruneSnapshots | S:canonical 快照永不删；同日只留最后一份 dated；retentionDays 只从用户策略读取
-src/profile/person-tool.ts[层=领域逻辑,域=扩展插件,重要性=高]: F:提供引擎室画像裁决与读取工具 | R:code:src/profile/commit.ts,code:src/profile/turn-context.ts,code:src/profile/consolidate.ts | A:person_write,person_read | S:person_write 只能在 consolidation turn 上下文调用；证据编号由代码物化；读写都受 home session 边界约束
-src/profile/consolidate.ts[层=领域逻辑,域=流程调度,重要性=高]: F:调度画像整合轮次与收件箱结算 | R:code:src/profile/person-tool.ts,code:src/profile/commit.ts,code:src/profile/inbox.ts | A:runConsolidation,shouldConsolidate | S:零交单重试一次并保留 inbox；只移除本轮 drained ids；结算 aging 走空 ops commitOps
-src/screen/vision.ts[层=集成适配,域=网络协议,重要性=高]: F:路由原生与 ModLens 截图识别 | R:code:src/core/orchestrator.ts,code:src/screen/screenpulse.ts,code:src/vault/vault.ts | A:describeScreenVision,resolveVisionEnginePrecedence | S:原生图片进入宿主附件库并发送 provider；取消不得记 screen_vision 失败；错误必须脱敏
-src/vault/vault.ts[层=持久化,域=安全隐私,重要性=最高]: F:管理 KHBV2 加密与平台密钥 | R:code:src/core/path-guard.ts,code:src/core/atomic-fs.ts,code:src/core/file-lock.ts | A:loadJson,saveJson,masterKey,upgradeVaultTree | S:已有密钥不可读时不得换新；非 Windows 拒绝 KHBV1；明文临时文件用完即焚
-src/vault/migrate.ts[层=持久化,域=安全隐私,重要性=高]: F:打包与恢复口令加密记忆 | R:code:src/vault/vault.ts,code:src/profile/snapshot.ts,code:src/profile/store.ts | A:collectMigrationEntries,encryptContainer,applyMigrationEntries | S:导入白名单闭合；settings/gate/screen/vault.key 不迁移；解密失败整包不落地
-src/vault/burn-list.ts[层=持久化,域=可靠性恢复,重要性=高]: F:定义并执行运行时数据焚毁 | R:code:src/vault/vault.ts,code:src/profile/snapshot.ts,code:src/core/atomic-fs.ts | A:planBurn,executeBurn | S:settings 默认保留；快照归档与恢复前备份必须覆盖；BURN_EVENT 写 journal
-src/sources/bilibili.ts[层=集成适配,域=网络协议,重要性=高]: F:拉取并过滤 B 站观看历史 | R:code:src/seeds/pool.ts,code:src/vault/vault.ts,code:src/cli/bili-login.ts | A:startBilibiliSource,runBilibiliSource | S:独立 2 小时定时器；失败静默不阻塞 beat；凭据不写审计
-src/rpc.ts[层=集成适配,域=网络协议,重要性=高]: F:暴露面板 JSON-RPC 端点 | R:code:src/index.ts,code:src/core/orchestrator.ts,code:src/config/ui-config.ts,code:src/core/bindings.ts,code:src/cli/bili-login.ts,code:src/weekly/report.ts,code:src/browse/interests-edit.ts | A:POST /api/heartbeat,33 endpoints | S:宿主闸门缺失只开 5 个只读端点；端点表必须无原型链；写入全经 path guard
-client.js[层=应用编排,域=用户交互,重要性=很高]: F:渲染七标签原生面板 | R:code:src/rpc.ts,code:scripts/panel-smoke.mjs | A:plugins.bundle.config | S:面板文案以内联 DICT.zh/DICT.en 为准；同时注册短名与 scoped 全名；只读态不得显示兜底默认值；迟到 RPC 不得覆盖新挂载
-src/cli/index.ts[层=开发工具,域=跨域通用,重要性=高]: F:提供 18 个运维命令 | R:code:src/core/paths.ts,code:src/profile/store.ts,code:src/vault/migrate.ts,code:src/seeds/pool.ts | A:heartbeat <command> | S:CLI 独立进程；focus 必须落盘；直接执行守卫用 pathToFileURL；迁移口令只走 stdin
-src/ledger/ledger.ts[层=领域逻辑,域=数据状态,重要性=高]: F:管理账本与错题本及归档 | R:code:src/ledger/tool.ts,code:src/ledger/archive.ts,code:src/index.ts | A:appendEntry,markDone,scanPending | S:先归档后改写活页；去重窗含 DST 宽限；手写无法识别行必须保留
-src/ledger/tool.ts[层=领域逻辑,域=扩展插件,重要性=中]: F:注册账本与错题本模型工具 | R:code:src/ledger/ledger.ts,code:src/index.ts | A:buildLedgerTool,buildCorrectionsTool | S:两工具共用 ledgerTool 开关；写操作非并发安全；单条 120 字
-src/notepad/tool.ts[层=领域逻辑,域=扩展插件,重要性=中]: F:注册单格心事匣工具 | R:code:src/notepad/store.ts,code:src/index.ts,code:src/core/session-gate.ts | A:buildNotepadTool | S:只在投递会话可见；同文本保留年龄；写新盖旧
-src/excerpt/tool.ts[层=领域逻辑,域=扩展插件,重要性=辅助]: F:注册明文摘抄本工具 | R:code:src/excerpt/excerpt.ts,code:src/index.ts | A:buildExcerptTool | S:单条 300 字；list 最近 10 条；remove 必须显式
-src/weekly/report.ts[层=领域逻辑,域=流程调度,重要性=中]: F:管理周报锚点、生成与保留 | R:code:src/weekly/collect.ts,code:src/core/orchestrator.ts,code:src/vault/vault.ts | A:weeklyDue,saveWeeklyReport,listWeeklyReports | S:首份在锚点满 7 天后；LLM 失败回落模板；默认保留 3 份
-src/statusbar/time-inject.ts[层=应用编排,域=用户交互,重要性=中]: F:注入用户轮次时间并节流 | R:code:src/statusbar/track.ts,code:src/core/orchestrator.ts,code:src/index.ts | A:registerTimeInjection,shouldInjectTime | S:仅 step1 且用户来源；子代理跳过；0 分钟关闭
-src/statusbar/track.ts[层=应用编排,域=用户交互,重要性=中]: F:选择状态栏传输轨道并渲染 | R:code:src/statusbar/store.ts,code:src/statusbar/time-inject.ts,code:src/core/session-gate.ts | A:registerStatusbarSection,renderStatusText | S:仅投递会话渲染；Track A 不渲染 note；Track B 可渲染 note，专注模式 note 含 HH:MM；精确时间注入另由 time-inject 负责
-```
+===/<repository>/src/seeds/===
+pool.ts[DD7L]: F:管理素材池生命周期与配额 | R:code:src/seeds/report.ts,code:src/core/orchestrator.ts,code:src/sources/bilibili.ts | A:addSeed,loadPool,archiveSeedById,restoreSeed | S:去重包含近 30 天归档且最多 50 条；短文本跳过相似度；B 站来源上限为 6
+report.ts[DM7M]: F:接收投递报账并绑定 delivery_id | R:code:src/core/material.ts,code:src/core/file-lock.ts,code:src/core/orchestrator.ts | A:buildSeedReportTool,readSeedReports | S:重复检查与追加同锁；unknown delivery 不回显活编号；silent 收尾只认当前投递
+
+===/<repository>/src/profile/===
+commit.ts[PD7S]: F:统一画像写入与审计 | R:code:src/profile/store.ts,code:src/profile/person-tool.ts,code:src/profile/consolidate.ts | A:commitOps | S:每次现读 profile.json；空 ops 只有 age 才写盘；审计只记 op/id/chars
+store.ts[PD9L]: F:维护画像投影、流水、重放与恢复 | R:code:src/profile/commit.ts,code:src/profile/snapshot.ts,code:src/profile/types.ts | A:loadProfile,replayJournal,restoreAt,verifyProfile,rebuildProfile | S:journal 是唯一权威；restore 只改投影；verify 差异可能是恢复后的预期状态
+snapshot.ts[PR7M]: F:折叠 journal 并管理还原点 | R:code:src/profile/store.ts,code:src/profile/commit.ts | A:snapshotProfile,snapshotIfDue,pruneSnapshots | S:canonical 快照永不删；同日只留最后一份 dated；retentionDays 只从用户策略读取
+person-tool.ts[DE7L]: F:提供引擎室画像裁决与读取工具 | R:code:src/profile/commit.ts,code:src/profile/turn-context.ts,code:src/profile/consolidate.ts | A:person_write,person_read | S:person_write 只能在 consolidation turn 上下文调用；证据编号由代码物化；读写都受 home session 边界约束
+consolidate.ts[DW7M]: F:调度画像整合轮次与收件箱结算 | R:code:src/profile/person-tool.ts,code:src/profile/commit.ts,code:src/profile/inbox.ts | A:runConsolidation,shouldConsolidate | S:零交单重试一次并保留 inbox；只移除本轮 drained ids；结算 aging 走空 ops commitOps
+
+===/<repository>/src/screen/===
+vision.ts[IN7L]: F:路由原生与 ModLens 截图识别 | R:code:src/core/orchestrator.ts,code:src/screen/screenpulse.ts,code:src/vault/vault.ts | A:describeScreenVision,resolveVisionEnginePrecedence | S:原生图片进入宿主附件库并发送 provider；取消不得记 screen_vision 失败；错误必须脱敏
+
+===/<repository>/src/vault/===
+vault.ts[PS9L]: F:管理 KHBV2 加密与平台密钥 | R:code:src/core/path-guard.ts,code:src/core/atomic-fs.ts,code:src/core/file-lock.ts | A:loadJson,saveJson,masterKey,upgradeVaultTree | S:已有密钥不可读时不得换新；非 Windows 拒绝 KHBV1；明文临时文件用完即焚
+migrate.ts[PS7M]: F:打包与恢复口令加密记忆 | R:code:src/vault/vault.ts,code:src/profile/snapshot.ts,code:src/profile/store.ts | A:collectMigrationEntries,encryptContainer,applyMigrationEntries | S:导入白名单闭合；settings/gate/screen/vault.key 不迁移；解密失败整包不落地
+burn-list.ts[PR7M]: F:定义并执行运行时数据焚毁 | R:code:src/vault/vault.ts,code:src/profile/snapshot.ts,code:src/core/atomic-fs.ts | A:planBurn,executeBurn | S:settings 默认保留；快照归档与恢复前备份必须覆盖；BURN_EVENT 写 journal
+
+===/<repository>/src/sources/===
+bilibili.ts[IN7L]: F:拉取并过滤 B 站观看历史 | R:code:src/seeds/pool.ts,code:src/vault/vault.ts,code:src/cli/bili-login.ts | A:startBilibiliSource,runBilibiliSource | S:独立 2 小时定时器；失败静默不阻塞 beat；凭据不写审计
+
+===/<repository>/src/cli/===
+index.ts[XG7L]: F:提供 18 个运维命令 | R:code:src/core/paths.ts,code:src/profile/store.ts,code:src/vault/migrate.ts,code:src/seeds/pool.ts | A:heartbeat <command> | S:CLI 独立进程；focus 必须落盘；直接执行守卫用 pathToFileURL；迁移口令只走 stdin
+
+===/<repository>/src/ledger/===
+ledger.ts[DD7L]: F:管理账本与错题本及归档 | R:code:src/ledger/tool.ts,code:src/ledger/archive.ts,code:src/index.ts | A:appendEntry,markDone,scanPending | S:先归档后改写活页；去重窗含 DST 宽限；手写无法识别行必须保留
+tool.ts[DE5S]: F:注册账本与错题本模型工具 | R:code:src/ledger/ledger.ts,code:src/index.ts | A:buildLedgerTool,buildCorrectionsTool | S:两工具共用 ledgerTool 开关；写操作非并发安全；单条 120 字
+
+===/<repository>/src/notepad/===
+tool.ts[DE5S]: F:注册单格心事匣工具 | R:code:src/notepad/store.ts,code:src/index.ts,code:src/core/session-gate.ts | A:buildNotepadTool | S:只在投递会话可见；同文本保留年龄；写新盖旧
+
+===/<repository>/src/excerpt/===
+tool.ts[DE3T]: F:注册明文摘抄本工具 | R:code:src/excerpt/excerpt.ts,code:src/index.ts | A:buildExcerptTool | S:单条 300 字；list 最近 10 条；remove 必须显式
+
+===/<repository>/src/weekly/===
+report.ts[DW5M]: F:管理周报锚点、生成与保留 | R:code:src/weekly/collect.ts,code:src/core/orchestrator.ts,code:src/vault/vault.ts | A:weeklyDue,saveWeeklyReport,listWeeklyReports | S:首份在锚点满 7 天后；LLM 失败回落模板；默认保留 3 份
+
+===/<repository>/src/statusbar/===
+time-inject.ts[AU5M]: F:注入用户轮次时间并节流 | R:code:src/statusbar/track.ts,code:src/core/orchestrator.ts,code:src/index.ts | A:registerTimeInjection,shouldInjectTime | S:仅 step1 且用户来源；子代理跳过；0 分钟关闭
+track.ts[AU5M]: F:选择状态栏传输轨道并渲染 | R:code:src/statusbar/store.ts,code:src/statusbar/time-inject.ts,code:src/core/session-gate.ts | A:registerStatusbarSection,renderStatusText | S:仅投递会话渲染；Track A 不渲染 note；Track B 可渲染 note，专注模式 note 含 HH:MM；精确时间注入另由 time-inject 负责
+
 
 ---
 

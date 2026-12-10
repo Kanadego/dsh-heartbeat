@@ -1,6 +1,6 @@
 # @kanadego/dsh-heartbeat — 开发者设计与维护手册
 
-> **当前版本**：v2.4.0 · **宿主兼容**：DSH `0.2.2-rc.1` 及以上 · **平台**：Windows / Linux / macOS
+> **当前版本**：v2.5.0 · **宿主兼容**：DSH `^0.2.2-rc.1 || ^0.2.3-0` · **平台**：Windows / Linux / macOS
 >
 > 本文面向插件维护者与二次开发者。正文先解释系统为什么这样设计、模块如何协作；文件名、参数名和常量名会就近保留在真正需要说明它的位置，并在源码表、配置表和常量表中集中索引。这样既不打断阅读，也能直接按名字检索和修改。
 
@@ -32,7 +32,7 @@
 
 ### 1.3 画像写入的一致性与可恢复性
 
-v2.4.0 把画像写入收敛为一条路径：
+v2.5.0 在 v2.4.0 的画像统一写入路径上，增加项目续期与状态的事务化持久化：
 
 ```text
 person_write / consolidation → commitOps → 现读当前投影 → 应用操作 → 持久化
@@ -47,6 +47,18 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 时间旅行恢复只改写当前投影：先备份当前画像，再写入目标时刻的视图，流水保持完整。`profile restore --at <ISO>` 支持 `--dry-run` 预览；no-op 判断只比较条目 id/content 集合。恢复后 `profile verify` 报告投影与流水差异是预期行为，`profile rebuild` 可回到最新。
 
 ---
+
+### 1.4 进行中项目状态与决策上下文
+
+projects 分区仍保存项目画像条目，运行状态由 `projects-state.json` 投影维护。画像 journal 是事件权威，项目事件与画像变更按同一提交边界持久化；投影携带 journal 水位，可从事件重放修复。TOUCH 只接受代码验证过的当前观察证据，时间戳由代码从证据生成。有效提及续期活跃期，超时进入休眠而保留画像，结案与唤醒使用显式 CLOSE / WAKE 操作。
+
+项目运行态参与闲逛选题和截屏识别，但只传递从活跃项目派生的短上下文。闲逛按项目候选过滤、冷却和搜索记录控制参与度；识图上下文排除 psy 与 comm 分区，并在项目状态不可读时保持原有识图提示。陪伴会话可列出、结案和唤醒项目，面板提供进行中项目视图与活跃期设置。
+
+沟通偏好由 comm 分区派生为决策轮的候选排除声明和跨跳提示。声明每跳覆盖，提示只用于决策上下文，不改变素材池生命周期或硬性表达门禁。
+
+### 1.5 单跳编排与调度所有权
+
+`src/core/orchestrator.ts` 保留单跳编排入口，轮次、阶段、投递、状态和引擎室运行时分置于职责模块。interval、startup、retry、wake 与 watchdog 调度由唯一 owner 管理；startup 首次 15 秒窗口在模块生命周期内保持稳定，重复启动不会重置窗口。
 
 ## 2. 源码目录与数据落盘索引
 
@@ -175,7 +187,13 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 
 #### 沟通边界、候选排除与风格提示
 
-候选筛选在决策轮（反刍备料）内联完成，不新增模型调用。反刍提示词里附一段「他的沟通边界（只作排除用）」：取自画像 comm 分区中稳定（`temporal=stable`）、有效（未失效、未被 `supersededBy` 顶替）的明确负面偏好，最多 `COMM_BOUNDARY_MAX_ITEMS`（5）条、每条 ≤ `COMM_BOUNDARY_MAX_CHARS`（60）码点（含省略号，按码点截断，不劈开代理对）。派生口径是「约定优先 + 正则兜底」：`subTopic=avoid` 直接认，否则正文必须同时命中回避标记、话题对象词，且不含行为指令语境词；宁缺毋滥，读盘或解析异常一律 fail-open 返回空数组（`src/profile/comm-boundary.ts`）。
+候选排除没有单独开一次模型调用，是在决策轮（反刍备料）里内联完成的。反刍提示词本身会多出一小段「他的沟通边界（只作排除用）」，用途只有一个：告诉模型这轮哪些方向别提。
+
+这一段的内容取自画像 comm 分区，而且只挑同时满足三个条件的条目——`temporal` 为 `stable`、当前有效（未失效）、没有被 `supersededBy` 顶替。至于它算不算「明确负面偏好」，由派生逻辑自己判，不交给模型现场发挥。
+
+判定口径是「约定优先、正则兜底」。`subTopic` 写 `avoid` 的条目直接认，正文不再过筛；其余条目要走一道正则：正文得同时命中回避标记和话题对象词，并且不含行为指令语境词。两条路都走不通就丢掉，宁缺毋滥；读盘或解析出任何异常，一律 fail-open 返回空数组，提示词里就当没有这一段。
+
+条数和长度都有硬顶：最多 `COMM_BOUNDARY_MAX_ITEMS`（5）条，每条 `COMM_BOUNDARY_MAX_CHARS`（60）码点，超长按码点截断并补省略号，不会劈开代理对。这段逻辑集中在 `src/profile/comm-boundary.ts`，是纯函数，不额外读写磁盘。
 
 决策 JSON 在既有的 `{seed_ids, doing}` 之外多一个可选字段 `exclude: [{id, why}]`，`why` 只接受 `offTopic` / `repeat` / `sharp` / `flat` 四个固定枚举码，含义都是「本轮不递」。`src/core/decision-filter.ts` 负责解析与过滤：id 去空白后必须是非空字符串，未知码只作废该条、重复 id 只留第一条；模型没给、字段格式不对、或 id 不属于本轮候选，一律等于没筛（fail-open），不抛错、不补默认码。过滤只作用本轮候选副本，素材池记录、去重与生命周期都不变；剔空后按既有 `silent` 收尾（`reason=no material`，与素材池为空的 `no candidates` 区分），不投递、不计表达额度、不触发不透明重试。
 
@@ -183,7 +201,11 @@ person_write / consolidation → commitOps → 现读当前投影 → 应用操�
 
 排除声明同时落进 `gate.json` 的可选字段 `lastExclude`（`{id, why}` 数组，`why` 必须是合法码、最多 8 条，每跳无条件覆盖），供下一跳派生风格提示；它只表示「那一轮不递」，不删素材池，也不在下一跳继续剔除候选。本轮 `{id, why}` 就缓存在这里（`id` 与 `why` 都保留），但它不进审计日志、不写正文，也不落任何画像原文——审计只记条数与原因计数。
 
-落地时序：纯函数层（`src/profile/comm-boundary.ts`、`src/core/decision-filter.ts`）随 commit `cb6df78` 已合入；提示词接线、`decision_exclude` 审计事件与 `gate.json` 的 `lastExclude` 落盘随 commit `4607f09` 已合入；styleHint 优先级随后续改动（`7a0fb9f`，配套用例 `6ae0c8b`）改为 claims 优先、idle 兜底。
+落地按三步走：
+
+- 纯函数层先落地：`src/profile/comm-boundary.ts` 与 `src/core/decision-filter.ts`，随 `cb6df78` 合入。
+- 接线其次：提示词加沟通边界段、`decision_exclude` 审计事件、`gate.json` 的 `lastExclude` 落盘，随 `4607f09` 合入。
+- 排序后修：styleHint 的优先级在 `7a0fb9f` 改成 claims 优先、idle 兜底，配套用例见 `6ae0c8b`。
 
 #### 五个陪伴 Agent 工具
 

@@ -2,7 +2,7 @@
 
 dsh-heartbeat 的完整版本历史，最新的在最上面。
 
-> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.4.x，并展开最新小版本 v2.4.0；更早的记录都收在这里。
+> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.5.x，并展开最新小版本 v2.5.0；更早的记录都收在这里。
 
 - 逐版独立的 release notes（v1.6.2 起）：[docs/releases/](docs/releases/README.md)
 - v1.4.x 及更早：见 [docs/releases/legacy-changelog.md](docs/releases/legacy-changelog.md)
@@ -11,20 +11,57 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 
 | 你的情况 | 建议动作 |
 | --- | --- |
-| 从 v2.3.x 升级到 v2.4.0 | 先导出迁移包备份，再正常升级并重启。无需手动迁移画像；升级后检查「画像」页与心跳日志 |
+| 从 v2.4.x 升级到 v2.5.0 | 使用前先备份数据；升级后检查「画像」页与心跳日志 |
 | 想查看历史还原点 | 使用 `profile snapshots`；默认查看保留窗口内的快照 |
 | 想恢复某个时间点的画像 | 先用 `profile restore --at <ISO> --dry-run` 预览，再执行真实恢复；恢复前会自动备份当前视图 |
 | 恢复后 `profile verify` 报差异 | 这是预期行为；`profile rebuild` 可回到最新状态 |
 | 想调整快照保留天数 | 在用户策略文件 `settings/policy.json` 设置 `profile.retentionDays`；默认 30 天，面板暂无入口 |
 | 使用旧 DSH 宿主 | 画像工具会回退到全局注册并加正身会话校验；功能不缺失，但工具隔离粒度依赖宿主能力 |
 
-**当前兼容范围**：插件 v2.4.0，Node `>=22.19.0`，DSH `0.2.2-rc.1` 及以上。
+**当前兼容范围**：插件 v2.5.0，Node >=22.19.0，DSH peer ^0.2.2-rc.1 || ^0.2.3-0。
 
-**日期与证据**：v2.4.0 文档日期为 2026-12-01；Git release commit 为 `2e58032`（2026-12-01，`chore(release): v2.4.0`）。`v2.4.0` tag 与 GitHub Release 已于 2026-12-03 发布。
+**日期与证据**：v2.5.0 文档更新于 2026-12-10；release commit 与 tag 待发版。
 
 ---
 
 <details open>
+<summary><b>v2.5.x</b></summary>
+
+### v2.5.0 · 2026-12-10（进行中项目生命周期 · 沟通偏好适配 · 调度与持久化可靠性）
+
+#### 用户可感知的变化
+
+- 画像进行中项目按活跃、休眠和结案管理；有效提及续期，休眠项目可在陪伴会话唤醒，项目上下文参与闲逛与识图。
+- 沟通偏好中的明确回避项可过滤本轮候选，决策结果每跳覆盖并派生下一跳提示。
+- 面板增加进行中项目视图与活跃期设置；陪伴会话提供项目列表、结案与唤醒工具。
+
+#### 行为变化
+
+- **启动窗口语义修正（88ac64a）**：15 秒 startup 窗口由每次 startOrchestrator 调用重置改为模块级首次启动窗口；重复启动保持首次窗口，不再重新开始计时。这是行为修正，不是等价重构。
+- 未 TOUCH 的项目条目执行 close 不再报告成功；TOUCH 与同轮画像改动同事务提交，损坏的项目投影 fail closed。
+- lastExclude 每跳覆盖；项目状态工具和读取路径按会话边界校验。
+
+#### Agent 可见的变化
+
+- 画像 journal 增加项目 TOUCH / CLOSE / WAKE 事件与状态重放投影；项目状态进入快照、迁移、焚毁与 wipe 范围。
+- 活跃项目以限长弱上下文进入 Native / ModLens 识图；沟通边界与排除声明接入决策轮。
+- 宿主工具 API 兼容层按能力指纹适配 register 签名，支持 DSH 0.2.3-alpha.3。
+
+#### 重构与可靠性
+
+- 心跳编排拆分类型、状态、相位、轮次、投递、表达、观察、beat 与引擎室运行时；调度 interval/startup/retry/wake/watchdog 收敛为唯一 owner。
+- 项目状态写入使用文件锁与 fsync；焚毁清单覆盖恢复前备份，焚毁后 vault 容器统一 staging；tmpDir 入口统一并在 mkdir 失败时降级。
+- 决策轮工具调用标记按真实调用处理，不误判为发声失败。
+
+#### 文档
+
+- [README](README.md)
+- [设计与维护手册](DESIGN.md)
+- [使用指南](USAGE-GUIDE.md)
+
+</details>
+
+<details>
 <summary><b>v2.4.x</b></summary>
 
 ### v2.4.0 · 2026-12-01（画像写入收口 · 快照与时间旅行恢复 · 新工具 person_write/person_read）
