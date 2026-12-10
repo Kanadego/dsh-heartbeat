@@ -33,6 +33,7 @@ import { loadPool, savePool, seedsFilePath } from '../src/seeds/pool.js';
 import { beat, resetHomeAgent, type OrchestratorDeps } from '../src/core/orchestrator.js';
 import { resetDroppedStreak } from '../src/core/orchestrator/expression.js';
 import { readBeatState, readLastExclude, writeBeatState } from '../src/core/orchestrator/home/beat-state.js';
+import { deriveStyleHint } from '../src/core/decision-filter.js';
 import { saveJson } from '../src/vault/vault.js';
 import { screenJsonPath } from '../src/screen/screenpulse.js';
 import type { Policy } from '../src/config/schema.js';
@@ -144,8 +145,14 @@ interface Harness {
   deliveredPrompts: string[];
 }
 
-/** 真 beat 的最小宿主：home 回答决策 JSON，bound 会话照常出声。 */
-function makeHarness(decisionRaw: string, spoken: string, policy: Policy = POLICY): Harness {
+/** 真 beat 的最小宿主：home 回答决策 JSON，bound 会话照常出声。
+ *  decisionThrows 让决策轮直接抛错（模拟超时/宿主故障的 deferred 终态）。 */
+function makeHarness(
+  decisionRaw: string,
+  spoken: string,
+  policy: Policy = POLICY,
+  opts: { decisionThrows?: boolean } = {},
+): Harness {
   const paths = { ...workspace(), assetsDir: path.join(sandbox, 'missing-assets') };
   fs.mkdirSync(paths.settingsDir, { recursive: true });
   // 兴趣为空：wander/refill 留在外面，本跳唯一的模型回合就是决策轮 + 投递轮。
@@ -160,6 +167,7 @@ function makeHarness(decisionRaw: string, spoken: string, policy: Policy = POLIC
     options: { model: 'test-model' },
     followup: (message: unknown) => { decisionPrompts.push(messageText(message)); },
     whenIdle: async () => {
+      if (opts.decisionThrows) throw new Error('decision turn blew up');
       homeEvents.push({ type: 'assistant/message', data: { content: [{ type: 'text', text: decisionRaw }] } });
       homeEvents.push({ type: 'turn/end', data: { reason: { kind: 'completed' } } });
     },
@@ -215,7 +223,7 @@ function makeHarness(decisionRaw: string, spoken: string, policy: Policy = POLIC
 async function runBeat(
   decisionRaw: string,
   spoken = '今天这条素材挺有意思。',
-  opts: { policy?: Policy; ids?: string[]; screenProcess?: string } = {},
+  opts: { policy?: Policy; ids?: string[]; screenProcess?: string; decisionThrows?: boolean } = {},
 ): Promise<Harness> {
   const ids = opts.ids ?? ['s1', 's2'];
   seedPool(ids, { s1: '素材一的正文甲', s2: '素材二的正文乙' });
@@ -235,7 +243,9 @@ async function runBeat(
       captured_at: new Date().toISOString(),
     });
   }
-  const harness = makeHarness(decisionRaw, spoken, opts.policy ?? POLICY);
+  const harness = makeHarness(decisionRaw, spoken, opts.policy ?? POLICY, {
+    decisionThrows: opts.decisionThrows,
+  });
   try {
     await beat(harness.deps, 'wake');
   } finally {
@@ -553,4 +563,55 @@ test('(g-idle2) 窗口 unknown 且无上一跳 exclude 时不出风格提示', a
   assert.equal(prompt.includes('## 风格提示'), false);
   assert.equal(prompt.includes('他这会儿闲，可以多说两句'), false);
   assert.match(prompt, /^## 素材池候选\(id: 内容\)$/m);
+});
+
+// ── B4：lastExclude 每跳无条件覆盖 ───────────────────────────────────────────
+// 病灶：解析失败 / decision_markup / 决策轮 deferred / 无候选 silent 这些提前
+// return 的分支都不写 lastExclude，于是上一跳的排除原因活到下一跳，deriveStyleHint
+// 照旧消费，风格提示跨跳漂移。下列用例统一先造「上一跳残留」，再走各条终态路径，
+// 断言 gate.json 里它真的没了、下一跳的提示词里也不再出现风格提示。
+
+const STALE = [{ id: 's9', why: 'sharp' }] as const;
+
+test('(b4-1) 解析失败：上一跳 lastExclude 被清空，下一跳不再出风格提示', async () => {
+  writeBeatState(guard, workspace(), { lastExclude: [...STALE] });
+  assert.deepEqual(readLastExclude(guard, workspace()), [...STALE], '造数：上一跳残留 sharp');
+
+  await runBeat('这轮模型忘了输出对象');
+  const audit = auditEvents();
+  assert.equal(single(audit, 'spoke_failed').reason, 'unparseable decision output');
+  assert.deepEqual(readLastExclude(guard, workspace()), [], '本轮没给 exclude，就不许留上一跳的');
+  assert.equal(readBeatState(guard, workspace()).lastExclude, undefined);
+
+  // 下一跳：窗口 unknown、上一跳记忆为空 → 风格提示整节不出现。
+  resetHomeAgent();
+  const { decisionPrompts } = await runBeat('{"seed_ids":["s1"]}');
+  assert.ok(decisionPrompts.length >= 1, '下一跳必须真跑到决策轮');
+  assert.equal(decisionPrompts[0]!.includes('## 风格提示'), false, '残留的 sharp 不许漂到下一跳');
+  assert.equal(deriveStyleHint({ claims: readLastExclude(guard, workspace()), idle: false }), null);
+});
+
+test('(b4-2) 决策轮异常 deferred：上一跳 lastExclude 同样被清空', async () => {
+  writeBeatState(guard, workspace(), { lastExclude: [{ id: 's9', why: 'flat' }] });
+  assert.deepEqual(readLastExclude(guard, workspace()), [{ id: 's9', why: 'flat' }]);
+
+  const before = auditEvents().length;
+  await runBeat('unused', undefined, { decisionThrows: true });
+  const fresh = auditEvents().slice(before);
+
+  assert.equal(fresh.filter((e) => e.event === 'decision_deferred').length, 1, '必须真的走 deferred 终态');
+  assert.deepEqual(readLastExclude(guard, workspace()), [], '本跳没产出 claims → 空数组');
+  assert.equal(readBeatState(guard, workspace()).lastExclude, undefined);
+});
+
+test('(b4-3) 无候选素材的 silent 路径：上一跳 lastExclude 也被清空', async () => {
+  writeBeatState(guard, workspace(), { lastExclude: [{ id: 's9', why: 'offTopic' }] });
+
+  const before = auditEvents().length;
+  await runBeat('{"seed_ids":["s1"]}', undefined, { ids: [] });
+  const fresh = auditEvents().slice(before);
+
+  assert.equal(fresh.filter((e) => e.event === 'decision_markup').length, 0);
+  assert.equal(single(fresh, 'silent').reason, 'no candidates', '必须走「没有候选」的 early return');
+  assert.deepEqual(readLastExclude(guard, workspace()), []);
 });

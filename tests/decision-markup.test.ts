@@ -19,6 +19,7 @@ import {
   type OrchestratorDeps,
 } from '../src/core/orchestrator.js';
 import type { Policy } from '../src/config/schema.js';
+import { readLastExclude, writeBeatState } from '../src/core/orchestrator/home/beat-state.js';
 
 let sandbox = '';
 let guard: ReturnType<typeof createPathGuard>;
@@ -256,4 +257,18 @@ test('weekly silent count ignores decision_markup events', () => {
   );
   assert.equal(facts.silent, 1);
   assert.deepEqual(facts.silentTopReasons, [{ reason: 'quiet hours', count: 1 }]);
+});
+
+test('决策轮输出工具调用标记时，上一跳的 lastExclude 也被清空（B4）', async () => {
+  // 病灶：markup 分支在写回 lastExclude（只有正常解析后才执行）之前就 return，
+  // 上一跳的排除原因于是活到下一跳，deriveStyleHint 照旧消费。本用例先造残留，
+  // 再让决策轮输出工具调用标记，断言 gate.json 里那条真的没了。
+  writeBeatState(guard, workspace(), { lastExclude: [{ id: 's9', why: 'sharp' }] });
+  assert.deepEqual(readLastExclude(guard, workspace()), [{ id: 's9', why: 'sharp' }], '造数：上一跳残留 sharp');
+
+  const events = await runDecision('敏感片段ABC｜结尾');
+  assert.equal(events.filter((e) => e.event === 'decision_markup').length, 1, '必须真走 markup 终态');
+
+  assert.deepEqual(readLastExclude(guard, workspace()), [], 'markup 终态同样不许留上一跳的 exclude');
+  assert.equal(getLastBeat()?.reason, '决策轮输出工具调用标记，素材留到下一跳');
 });

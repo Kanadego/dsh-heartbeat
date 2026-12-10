@@ -144,6 +144,17 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   throwIfAborted(bc.signal, 'expression');
   const { deps, now } = bc;
   const { guard, paths, policy } = deps;
+  // B4（DESIGN-NEXT §4.2「每跳无条件覆盖」）: lastExclude 只表示「那一轮不递」。
+  // 本跳一进来先把上一跳的值读出来（只喂本跳 styleHint），随后立刻清空 gate.json：
+  // 于是解析失败 / looksLikeToolCallMarkup / 决策轮超时 deferred / 无候选 silent
+  // 这些**提前 return** 的终态路径也自动覆盖，不会再让下一跳 deriveStyleHint
+  // 消费跨跳残留。正常路径在决策轮后把本轮 claims 写回（见文件末尾）。
+  // 读写都 fail-open：读不出当没有；写不进最多是下一跳多一句风格提示，绝不阻断本跳。
+  let previousExclude: ExcludeClaim[] = [];
+  try {
+    previousExclude = readLastExclude(guard, paths);
+    if (previousExclude.length > 0) writeBeatState(guard, paths, { lastExclude: [] });
+  } catch { /* fail-open: 下一跳最多少一句风格提示 */ }
   const decision = await runGate(guard, policy, paths, now, bc.signal);
   if (decision.verdict === 'SILENT') {
     appendAuditLine(paths.logsDir + '/heartbeat.jsonl', { event: 'silent', reason: decision.reason });
@@ -286,7 +297,7 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   let styleHint: string | null = null;
   try {
     boundary = buildCommBoundary(guard, paths);
-    styleHint = deriveStyleHint({ claims: readLastExclude(guard, paths), idle: decision.window.cls === 'idle' });
+    styleHint = deriveStyleHint({ claims: previousExclude, idle: decision.window.cls === 'idle' });
   } catch {
     boundary = [];
     styleHint = null;
@@ -395,7 +406,8 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   // 三件事——① 只认 id 在本轮 offered 里的（越权 id 只计数、绝不按 id 删素材）；
   // ② 用 kept 副本继续往下映射，parsed.seed_ids 里指向被排除 id 的一并剔除；
   // ③ 无论有没有 claims 都把本轮 claims 写回 beat-state（没给就写空数组，清掉
-  // 上一跳的旧提示，免得风格提示跨跳漂移）。
+  // 上一跳的旧提示，免得风格提示跨跳漂移）。本跳开头已经无条件清空过一次（B4），
+  // 这里写的是本轮**校验后**的结果；两条路都走同一个 writeBeatState 合并写。
   // 这一段整体 fail-open：解析/过滤任何异常都当「没筛」，绝不让本跳因此沉默或报错。
   let kept = offered;
   let claims: ExcludeClaim[] = [];
