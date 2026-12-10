@@ -233,6 +233,12 @@ export function buildProjectsTool(deps: ProjectsToolDeps): unknown {
     const loaded = loadProjectsState(deps.guard, deps.dataDir);
     if (!loaded.ok) return fail('项目状态读取失败：' + String(loaded.reason ?? 'unreadable'));
     const project = findProject(loaded.state, id);
+    // ②b 从未 TOUCH 过的 id：projects-state 里没有行，CLOSE 会被
+    // applyProjectEvents 静默忽略（projects.ts:541-542），必须在这里就拒绝，
+    // 不许报一个 journal 有、投影没有的假成功。
+    if (!project) {
+      return fail(`project_not_tracked: ${id} 还没有任何进行中记录，先 TOUCH 再 close`);
+    }
     if (project && project.closedAt !== null) {
       return { ok: true, changed: false, id, message: '已结案，无需重复操作' };
     }
