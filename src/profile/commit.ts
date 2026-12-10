@@ -23,6 +23,7 @@ import {
 } from './store.js';
 import type { ProfileSchema } from './schema.js';
 import type { ProfileDoc, ProfileOp, ProjectEvent } from './types.js';
+import { getTurnContext } from './turn-context.js';
 
 export interface CommitOptions {
   runId: string;
@@ -89,6 +90,12 @@ export function commitOps(
   opts: CommitOptions,
   flags?: { age?: boolean },
 ): CommitOutcome {
+  // v2.5 B3: a direct commit while a verdict turn is open must land the turn's
+  // buffered writes FIRST. Otherwise this call loads a doc that predates them,
+  // and the buffered ops would be stranded (the turn close may never come).
+  // The flush re-enters commitOps; the context's flushing flag stops recursion.
+  const turn = getTurnContext();
+  if (turn?.flushPending && !turn.flushing) turn.flushPending();
   const doc = loadProfile(guard, profileFilePath(dataDir));
   // Project events alone are a legitimate write (a TOUCH carries no profile op):
   // nothing may early-return while either queue has work.

@@ -500,3 +500,74 @@ test('故障面：projects-state.json 建成目录 → TOUCH 仍 ok:true、journ
   assert.deepEqual(Object.keys(failed[0]!).sort(), ['error', 'event', 'journalAppended', 'runId', 'ts']);
   assert.equal(failed[0]!.journalAppended, true);
 });
+
+// ── B6（2026-12-09）：投影是派生视图，校验与重建都必须以 journal 为权威 ──────
+
+test('B6 验收：projects-state.json 损坏 + 已结案 → TOUCH 被拒（不因读取失败放行）', async () => {
+  const id = seedProjectEntry();
+  // 真实路径造出「已结案」：先 TOUCH 让条目进投影，再写一条 close 事件。
+  const ctx0 = startTurn();
+  try {
+    assert.equal(result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] })).ok, true);
+  } finally {
+    endTurn(ctx0);
+  }
+  commitOps(guard, paths.dataDir, [], {
+    runId: 'close-run',
+    policy,
+    now: NOW,
+    schema,
+    projectEvents: [{ type: 'close', id, at: iso(NOW), by: 'panel' }],
+  });
+
+  // 明文垃圾 → loadProjectsState ok:false（好的投影在盘上本来就是 KHBV2 容器）
+  fs.writeFileSync(projectsFile(), 'not json', 'utf8');
+
+  const before = snapshot();
+  const ctx = startTurn();
+  let r: ReturnType<typeof result>;
+  try {
+    r = result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o2'] }));
+  } finally {
+    endTurn(ctx);
+  }
+  assert.equal(r!.ok, false, '已结案就是已结案，投影读不出不许当成「项目不存在」放行');
+  assert.match(r!.reason ?? '', /已结案/);
+  assert.deepEqual(snapshot(), before, '拒绝必须做到磁盘零变化（坏投影也不许被顺手改写）');
+});
+
+test('B6 验收：损坏投影后 close 走真实写路径 → 投影按 journal 重建，历史项目仍在、seq 不倒退', async () => {
+  const id = seedProjectEntry();
+  const ctx0 = startTurn();
+  try {
+    assert.equal(result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] })).ok, true);
+  } finally {
+    endTurn(ctx0);
+  }
+  const seqBefore = loadProjectsState(guard, paths.dataDir).state.seq;
+  assert.equal(seqBefore, 1, '一次带项目事件的记录 → seq 1');
+
+  fs.writeFileSync(projectsFile(), 'not json', 'utf8');
+
+  const outcome = commitOps(guard, paths.dataDir, [], {
+    runId: 'close-run',
+    policy,
+    now: NOW,
+    schema,
+    projectEvents: [{ type: 'close', id, at: iso(NOW), by: 'panel' }],
+  });
+  assert.equal(outcome.rejected.length, 0);
+  assert.equal(outcome.applied.length, 0, 'close 只带项目事件');
+
+  const loaded = loadProjectsState(guard, paths.dataDir);
+  assert.equal(loaded.ok, true, loaded.reason);
+  const project = loaded.state.projects.find((p) => p.id === id);
+  assert.ok(project, '历史项目必须从 journal 重建回来，不能因为投影坏过就消失');
+  assert.equal(project!.closedAt, iso(NOW), '本次 close 必须落在重建后的投影上');
+  assert.deepEqual(project!.lastBySource, { chat: iso(NOW - 10 * DAY_MS) }, '重建必须带回历史续期时间');
+  assert.equal(loaded.state.seq, seqBefore + 1, 'seq 必须续着走，不许写回 0 或 1');
+  assert.ok(loaded.state.seq > 1, '高水位不许倒退');
+
+  const rebuild = audit().filter((l) => l.event === 'projects_state_rebuild_pending');
+  assert.equal(rebuild.length, 1, '重建必须留一行审计');
+});

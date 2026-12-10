@@ -18,7 +18,10 @@ import type { Policy } from '../src/config/schema.js';
 import { appendAuditLine, readAuditLines } from '../src/core/audit-log.js';
 import { createProfileTools } from '../src/profile/person-tool.js';
 import { beginTurnContext, endTurnContext, getTurnContext, type TurnContext } from '../src/profile/turn-context.js';
-import { journalFilePath, loadProfile, profileFilePath } from '../src/profile/store.js';
+import { ARCHIVE_PREFIX, journalFilePath, loadProfile, profileFilePath, replayJournal, RESTORE_MARKER_FILE, syncProjectsState } from '../src/profile/store.js';
+import { saveJson } from '../src/vault/vault.js';
+import { commitOps } from '../src/profile/commit.js';
+import { PROJECTS_STATE_FILE } from '../src/profile/projects.js';
 import { loadProfileSchema } from '../src/profile/schema.js';
 import { loadPool, seedsFilePath } from '../src/seeds/pool.js';
 import { CONSOLIDATION_TURN_PREFIX } from '../src/core/orchestrator.js';
@@ -103,6 +106,30 @@ interface Bytes {
 function snapshot(): Bytes {
   const r = (file: string): string => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
   return { profile: r(profileFile()), journal: r(journalFile()), seeds: r(seedsFile()) };
+}
+
+const journalLines = (): string[] =>
+  fs.existsSync(journalFile()) ? fs.readFileSync(journalFile(), 'utf8').trim().split('\n').filter(Boolean) : [];
+
+const projectsFile = () => path.join(paths.dataDir, PROJECTS_STATE_FILE);
+
+/** Seed a projects entry through the real write path (ADD), so ids/evidence
+ *  have production shape — same approach as profile-projects-touch.test.ts. */
+function seedProjectEntry(content = 'B3 项目条 MARKER-TOUCH'): string {
+  const outcome = commitOps(guard, paths.dataDir, [
+    {
+      op: 'ADD',
+      partition: 'projects',
+      topic: 'active_work',
+      subTopic: 'ongoing',
+      content,
+      temporal: 'volatile',
+      why: '种子：项目还在推进',
+      evidence: [{ kind: 'chat', at: new Date(NOW).toISOString(), ref: 'logs/heartbeat.jsonl#k0' }],
+    },
+  ], { runId: 'seed-run', policy, now: NOW, schema });
+  assert.equal(outcome.applied.length, 1, '种子条目必须写成功');
+  return String(outcome.applied[0]!.id);
 }
 
 const result = (v: unknown): { ok: boolean; op?: string; id?: string; changed?: boolean; reason?: string; hint?: string; message?: string; rows?: Record<string, unknown>[] } =>
@@ -232,18 +259,20 @@ test('batch4-w1: NOOP and CHAT_SEED keep their counters after TOUCH joined the e
 
 test('requirement 5: a successful write lands (journal + profile_op audit + readback)', async () => {
   const ctx = startTurn();
+  const journalBefore = fs.existsSync(journalFile()) ? fs.readFileSync(journalFile(), 'utf8').trim().split('\n').length : 0;
+  const auditBefore = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl')).filter((l) => l.event === 'profile_op').length;
   try {
-    const journalBefore = fs.existsSync(journalFile()) ? fs.readFileSync(journalFile(), 'utf8').trim().split('\n').length : 0;
     const r = result(await write.execute({ op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current', content: '在玩《杀戮尖塔2》', temporal: 'volatile', evidenceRefs: ['o1'], why: '观察' }));
     assert.equal(r.ok, true);
     assert.equal(r.op, 'ADD');
     assert.match(r.id ?? '', /^p/);
     assert.equal(ctx.wrote, 1);
 
-    const journal = fs.readFileSync(journalFile(), 'utf8').trim().split('\n');
-    assert.equal(journal.length, journalBefore + 1, 'journal grew by exactly one record');
-    const audit = readAuditLines<{ event: string; op: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
-    assert.equal(audit.filter((l) => l.event === 'profile_op').length, 1);
+    // v2.5 B3: the write is buffered — nothing hits disk until the turn closes.
+    const journalMid = fs.existsSync(journalFile()) ? fs.readFileSync(journalFile(), 'utf8').trim().split('\n').length : 0;
+    assert.equal(journalMid, journalBefore, 'delayed commit: journal untouched before endTurn');
+    const auditMid = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl')).filter((l) => l.event === 'profile_op').length;
+    assert.equal(auditMid, auditBefore, 'delayed commit: no profile_op audit before endTurn');
 
     // person_read sees it immediately — the whole point of the tool
     const view = result(await read.execute({ partition: 'interest' }));
@@ -255,6 +284,16 @@ test('requirement 5: a successful write lands (journal + profile_op audit + read
   } finally {
     endTurn(ctx);
   }
+
+  // the turn closed → the buffered write lands as exactly one journal record
+  const journal = fs.readFileSync(journalFile(), 'utf8').trim().split('\n');
+  assert.equal(journal.length, journalBefore + 1, 'journal grew by exactly one record');
+  const audit = readAuditLines<{ event: string; op: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.equal(audit.filter((l) => l.event === 'profile_op').length, 1);
+
+  // and the projection is durable on disk, not just in the turn's working copy
+  const onDisk = result(await read.execute({ partition: 'interest' }));
+  assert.equal(onDisk.rows?.[0]?.content, '在玩《杀戮尖塔2》');
 });
 
 test('requirement 6: three tool writes then settlement → all three survive (no clobbering)', async () => {
@@ -358,12 +397,18 @@ test('CHAT_SEED: lands in the pool with the per-run cap of 3; blank text refused
 });
 
 test('person_read: partition / keyword / includeInvalidated / limit filters', async () => {
+  // v2.5 B3: the tool buffers writes until the turn closes, so the two entries
+  // are landed first and the read side is exercised in a fresh turn against disk.
   const ctx = startTurn();
   try {
     await write.execute({ op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current', content: '在玩《杀戮尖塔2》', temporal: 'volatile', evidenceRefs: ['o1'] });
     await write.execute({ op: 'ADD', partition: 'comm', topic: 'expression', subTopic: 'style', content: '说话要短', evidenceRefs: ['o2'] });
+  } finally {
+    endTurn(ctx);
+  }
+  const readCtx = startTurn();
+  try {
     // an invalidated (expired) volatile entry
-    const { commitOps } = await import('../src/profile/commit.js');
     const expired = loadProfile(guard, profileFile());
     const entry = expired.partitions.interest!.entries.find((e) => e.content === '在玩《杀戮尖塔2》')!;
     entry.validTo = new Date(NOW + 1000).toISOString();
@@ -385,7 +430,7 @@ test('person_read: partition / keyword / includeInvalidated / limit filters', as
     const capped = result(await read.execute({ limit: 999 }));
     assert.ok((capped.rows?.length ?? 0) <= 50, 'limit is capped at 50');
   } finally {
-    endTurn(ctx);
+    endTurn(readCtx);
   }
 });
 
@@ -403,20 +448,298 @@ test('turn context singleton: nested begin throws; endTurnContext only honors th
 
 test('UPDATE through the tool: lands with changes and counts against the quota', async () => {
   const ctx = startTurn();
+  let id = '';
   try {
     const added = result(await write.execute({ op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'preference', content: '喜欢策略游戏', temporal: 'stable', evidenceRefs: ['o1'] }));
-    const id = String(added.id);
+    id = String(added.id);
     const r = result(await write.execute({ op: 'UPDATE', id, changes: { confidence: 0.55 }, why: '第二次观察确认' }));
     assert.equal(r.ok, true);
     assert.equal(r.id, id);
     assert.equal(ctx.wrote, 2);
-    const doc = loadProfile(guard, profileFile());
-    const entry = doc.partitions.interest!.entries.find((e) => e.id === id)!;
-    assert.equal(entry.confidence, 0.55);
-    assert.equal(entry.updateCount, 1);
+    // v2.5 B3: ADD + UPDATE are one buffered transaction — the disk still has neither.
+    const midDoc = loadProfile(guard, profileFile());
+    assert.equal(midDoc.partitions.interest?.entries.some((e) => e.id === id) ?? false, false, 'nothing on disk before endTurn');
   } finally {
     endTurn(ctx);
   }
+
+  const doc = loadProfile(guard, profileFile());
+  const entry = doc.partitions.interest!.entries.find((e) => e.id === id)!;
+  assert.equal(entry.confidence, 0.55);
+  assert.equal(entry.updateCount, 1);
+});
+
+test('B3: ADD + TOUCH in one turn land as exactly ONE journal record', async () => {
+  const ctx = startTurn();
+  const before = journalLines().length;
+  let id = '';
+  try {
+    const added = result(await write.execute({ op: 'ADD', partition: 'projects', topic: 'active_work', subTopic: 'ongoing', content: 'B3 一轮事务 MARKER', temporal: 'volatile', evidenceRefs: ['o1'], why: '观察' }));
+    assert.equal(added.ok, true, added.reason);
+    id = String(added.id);
+    const touched = result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] }));
+    assert.equal(touched.ok, true, touched.reason);
+    assert.equal(ctx.wrote, 1);
+    assert.equal(ctx.touches, 1);
+    assert.equal(journalLines().length, before, 'nothing hits the journal before the turn closes');
+    // v2.5 rework R2: the success audit must not precede the durable write either.
+    const auditBefore = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+    assert.equal(auditBefore.filter((l) => l.event === 'project_touch').length, 0, 'no project_touch audit before endTurn');
+  } finally {
+    endTurn(ctx);
+  }
+
+  const lines = journalLines();
+  assert.equal(lines.length, before + 1, 'one turn → exactly one record');
+  const last = JSON.parse(lines[lines.length - 1]!) as { applied: { op: string; id?: string }[]; entries: unknown[]; projects: { type: string; id: string }[] };
+  assert.equal(last.applied.filter((e) => e.op === 'ADD').length, 1);
+  assert.ok(Array.isArray(last.entries) && last.entries.length === 1, 'the record carries the affected entry too');
+  assert.equal(last.projects.length, 1);
+  assert.equal(last.projects[0]!.type, 'touch');
+  assert.equal(last.projects[0]!.id, id);
+
+  const auditAfter = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.equal(auditAfter.filter((l) => l.event === 'project_touch').length, 1, 'exactly one project_touch audit after the durable flush');
+
+  // replay must reproduce BOTH halves of the transaction
+  const replayed = replayJournal(guard, paths.dataDir);
+  assert.ok(replayed.doc.partitions.projects?.entries.some((e) => e.id === id), 'the entry survives replay');
+  const proj = replayed.projects.projects.find((p) => p.id === id);
+  assert.ok(proj, 'the touch survives replay');
+  assert.ok(proj!.lastBySource.chat, 'the touch source is recorded');
+});
+
+test('B3: same-turn ADD then two UPDATEs stay on one entry (no duplicate from delayed commit)', async () => {
+  const ctx = startTurn();
+  const before = journalLines().length;
+  try {
+    const added = result(await write.execute({ op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'preference', content: '同轮两次改 MARKER', temporal: 'stable', evidenceRefs: ['o1'] }));
+    assert.equal(added.ok, true, added.reason);
+    const id = String(added.id);
+    assert.equal(result(await write.execute({ op: 'UPDATE', id, changes: { content: '同轮两次改 第一版' }, why: '第一次' })).ok, true);
+    assert.equal(result(await write.execute({ op: 'UPDATE', id, changes: { content: '同轮两次改 第二版' }, why: '第二次' })).ok, true);
+    assert.equal(ctx.wrote, 3);
+  } finally {
+    endTurn(ctx);
+  }
+  assert.equal(journalLines().length, before + 1, 'three ops, one record');
+
+  const doc = loadProfile(guard, profileFile());
+  const entries = doc.partitions.interest!.entries.filter((e) => e.content.startsWith('同轮两次改'));
+  assert.equal(entries.length, 1, 'one entry — updates must not fork a second one');
+  assert.equal(entries[0]!.content, '同轮两次改 第二版');
+  assert.equal(entries[0]!.updateCount, 2);
+});
+
+test('B3: a failed step mid-turn leaves no half transaction (only the good op lands)', async () => {
+  const ctx = startTurn();
+  const before = journalLines().length;
+  try {
+    const added = result(await write.execute({ op: 'ADD', partition: 'interest', topic: 'games', subTopic: 'current', content: '半截测试 MARKER', temporal: 'volatile', evidenceRefs: ['o1'] }));
+    assert.equal(added.ok, true, added.reason);
+    // a store-level rejection must not poison the buffered ADD
+    const bad = result(await write.execute({ op: 'UPDATE', id: 'p_nope', changes: { content: 'x' }, why: '坏 id' }));
+    assert.equal(bad.ok, false);
+    // and a failed TOUCH must behave the same way
+    const badTouch = result(await write.execute({ op: 'TOUCH', id: 'p_nope', evidenceRefs: ['o1'] }));
+    assert.equal(badTouch.ok, false);
+    assert.equal(ctx.wrote, 1);
+    assert.equal(ctx.touches ?? 0, 0);
+  } finally {
+    endTurn(ctx);
+  }
+
+  const lines = journalLines();
+  assert.equal(lines.length, before + 1, 'only the successful ADD lands');
+  const last = JSON.parse(lines[lines.length - 1]!) as { applied: { op: string }[]; projects?: unknown[] };
+  assert.equal(last.applied.filter((e) => e.op === 'ADD').length, 1);
+  assert.equal(last.applied.filter((e) => e.op === 'UPDATE').length, 0);
+  assert.ok(!last.projects || last.projects.length === 0, 'no project event from the failed TOUCH');
+
+  const doc = loadProfile(guard, profileFile());
+  assert.equal(doc.partitions.interest?.entries.filter((e) => e.content === '半截测试 MARKER').length, 1);
+});
+
+test('B3: an entirely failed turn writes nothing at all', async () => {
+  const ctx = startTurn();
+  const before = snapshot();
+  try {
+    const r = result(await write.execute({ op: 'UPDATE', id: 'p_nope', changes: { content: 'x' }, why: '坏 id' }));
+    assert.equal(r.ok, false);
+  } finally {
+    endTurn(ctx);
+  }
+  assert.deepEqual(snapshot(), before, 'journal/profile/seeds all byte-identical');
+});
+
+test('R3-①: torn journal tail + corrupt projection → TOUCH refused with project_touch_blocked', async () => {
+  const id = seedProjectEntry();
+  fs.writeFileSync(projectsFile(), 'not json');
+  fs.appendFileSync(journalFile(), '{"ts":"2026-09-06T12:00:00.000Z","v":2,"entries":[');
+  const before = snapshot();
+  const ctx = startTurn();
+  try {
+    const r = result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] }));
+    assert.equal(r.ok, false, 'an incomplete journal must not renew anything');
+    assert.match(r.reason ?? '', /journal 不完整/);
+    assert.match(r.reason ?? '', /truncatedTail=1/);
+  } finally {
+    endTurn(ctx);
+  }
+  assert.deepEqual(snapshot(), before, 'a refused TOUCH writes nothing');
+  const audit = readAuditLines<{ event: string; reason?: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.equal(audit.filter((l) => l.event === 'project_touch').length, 0, 'no success audit on a refused TOUCH');
+  const blocked = audit.filter((l) => l.event === 'project_touch_blocked');
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0]!.reason ?? '', /journal 不完整/);
+});
+
+test('R3-②: a bad record in an archive shard also fails closed', async () => {
+  const id = seedProjectEntry();
+  fs.writeFileSync(projectsFile(), 'not json');
+  fs.writeFileSync(path.join(paths.dataDir, `${ARCHIVE_PREFIX}20260901T000000Z.jsonl`), 'not json\n');
+  const before = snapshot();
+  const ctx = startTurn();
+  try {
+    const r = result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] }));
+    assert.equal(r.ok, false, 'a bad shard record is a bad batch too');
+    assert.match(r.reason ?? '', /journal 不完整/);
+    assert.match(r.reason ?? '', /badRecords=1/);
+  } finally {
+    endTurn(ctx);
+  }
+  assert.deepEqual(snapshot(), before, 'a refused TOUCH writes nothing');
+  const audit = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.equal(audit.filter((l) => l.event === 'project_touch').length, 0);
+  assert.equal(audit.filter((l) => l.event === 'project_touch_blocked').length, 1);
+});
+
+test('R3-③: a failed flush writes the failure audit, no success audit, no bytes move', async () => {
+  const id = seedProjectEntry();
+  const ctx = startTurn();
+  try {
+    const r = result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] }));
+    assert.equal(r.ok, true, 'buffered write: the tool still reports ok');
+    const before = snapshot();
+    fs.chmodSync(journalFile(), 0o444);
+    try {
+      endTurn(ctx);
+    } finally {
+      fs.chmodSync(journalFile(), 0o666);
+    }
+    assert.deepEqual(snapshot(), before, 'journal/profile/seeds byte-identical after a failed flush');
+    const audit = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+    assert.equal(audit.filter((l) => l.event === 'project_touch').length, 0, 'no success audit when the write failed');
+    assert.equal(audit.filter((l) => l.event === 'profile_turn_flush_failed').length, 1, 'the failure is audited');
+  } finally {
+    endTurn(ctx);
+  }
+});
+
+test('R3-extra: an incomplete journal also blocks the projection write (no fake as-of state)', async () => {
+  const id = seedProjectEntry();
+  fs.writeFileSync(projectsFile(), 'not json');
+  fs.appendFileSync(journalFile(), '{"ts":"2026-09-06T12:00:00.000Z","v":2,"entries":[');
+  commitOps(guard, paths.dataDir, [], {
+    runId: 'close-run',
+    policy,
+    now: NOW,
+    schema,
+    projectEvents: [{ type: 'close', id, at: new Date(NOW).toISOString(), by: 'panel' }],
+  });
+  // The journal line landed (authoritative), but the derived projection must NOT
+  // be overwritten with a half-replayed state.
+  assert.equal(fs.readFileSync(projectsFile(), 'utf8'), 'not json', 'projection untouched when replay is incomplete');
+  const audit = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.equal(audit.filter((l) => l.event === 'projects_state_rebuild_incomplete').length, 1, 'the skip is audited');
+});
+
+test('R6: restore in effect + incomplete journal → TOUCH refused (restore view is gated too)', async () => {
+  const id = seedProjectEntry();
+  // A restore left a view in effect up to 30 days ago; work after it continues.
+  saveJson(guard, path.join(paths.dataDir, RESTORE_MARKER_FILE), {
+    untilTs: NOW - 30 * 86_400_000,
+    at: new Date(NOW).toISOString(),
+  });
+  fs.writeFileSync(projectsFile(), 'not json');
+  fs.appendFileSync(journalFile(), '{"ts":"2026-09-06T12:00:00.000Z","v":2,"entries":[');
+  const before = snapshot();
+  const ctx = startTurn();
+  try {
+    const r = result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] }));
+    assert.equal(r.ok, false, 'an incomplete restore view must not authorize a renewal');
+    assert.match(r.reason ?? '', /journal 不完整/);
+    assert.match(r.reason ?? '', /restore 视图/);
+    // Both restore replays see the torn tail and BOTH are counted (1 + 1).
+    assert.match(r.reason ?? '', /truncatedTail=2/);
+  } finally {
+    endTurn(ctx);
+  }
+  assert.deepEqual(snapshot(), before, 'a refused TOUCH writes nothing');
+  const audit = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.equal(audit.filter((l) => l.event === 'project_touch').length, 0);
+  assert.equal(audit.filter((l) => l.event === 'project_touch_blocked').length, 1);
+});
+
+test('R6b: an unreadable archive shard is a hole, not an empty shard', async () => {
+  const id = seedProjectEntry();
+  fs.writeFileSync(projectsFile(), 'not json');
+  // A directory named like a shard: listed by listArchiveFiles, unreadable.
+  fs.mkdirSync(path.join(paths.dataDir, `${ARCHIVE_PREFIX}20260901T000000Z.jsonl`));
+  const before = snapshot();
+  const ctx = startTurn();
+  try {
+    const r = result(await write.execute({ op: 'TOUCH', id, evidenceRefs: ['o1'] }));
+    assert.equal(r.ok, false, 'missing shard history must fail closed');
+    assert.match(r.reason ?? '', /journal 不完整/);
+    assert.match(r.reason ?? '', /unreadableShards=1/);
+  } finally {
+    endTurn(ctx);
+  }
+  assert.deepEqual(snapshot(), before, 'a refused TOUCH writes nothing');
+  const audit = readAuditLines<{ event: string }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  assert.equal(audit.filter((l) => l.event === 'project_touch').length, 0);
+  assert.equal(audit.filter((l) => l.event === 'project_touch_blocked').length, 1);
+});
+
+test('R8: write path + restore in effect must not save an incomplete view', async () => {
+  const id = seedProjectEntry();
+  saveJson(guard, path.join(paths.dataDir, RESTORE_MARKER_FILE), {
+    untilTs: NOW - 30 * 86_400_000,
+    at: new Date(NOW).toISOString(),
+  });
+  fs.writeFileSync(projectsFile(), 'not json');
+  fs.appendFileSync(journalFile(), '{"ts":"2026-09-06T12:00:00.000Z","v":2,"entries":[');
+  // A real write lands the close record after the torn line — the torn line is
+  // now mid-file (badRecords), and the projection rebuild must refuse to write.
+  commitOps(guard, paths.dataDir, [], {
+    runId: 'close-restore',
+    policy,
+    now: NOW,
+    schema,
+    projectEvents: [{ type: 'close', id, at: new Date(NOW).toISOString(), by: 'panel' }],
+  });
+  assert.equal(fs.readFileSync(projectsFile(), 'utf8'), 'not json', 'an incomplete restore view must never be written as a clean projection');
+  const audit = readAuditLines<{ event: string; view?: string; truncatedTail?: number; badRecords?: number; unreadableShards?: number }>(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'));
+  const incomplete = audit.filter((l) => l.event === 'projects_state_rebuild_incomplete');
+  assert.equal(incomplete.length, 1, 'the skipped write is audited');
+  assert.equal(incomplete[0]!.view, 'restore', 'the audit names the restore view');
+  const counted = (incomplete[0]!.truncatedTail ?? 0) + (incomplete[0]!.badRecords ?? 0) + (incomplete[0]!.unreadableShards ?? 0);
+  assert.ok(counted >= 1, 'the damaged journal is counted in the audit');
+});
+
+test('R9: maintenance sync must not heal an incomplete restore view', async () => {
+  const id = seedProjectEntry();
+  saveJson(guard, path.join(paths.dataDir, RESTORE_MARKER_FILE), {
+    untilTs: NOW - 30 * 86_400_000,
+    at: new Date(NOW).toISOString(),
+  });
+  fs.writeFileSync(projectsFile(), 'not json');
+  fs.appendFileSync(journalFile(), '{"ts":"2026-09-06T12:00:00.000Z","v":2,"entries":[');
+  void id;
+  const report = syncProjectsState(guard, paths.dataDir);
+  assert.equal(report.action, 'failed', 'the heal must skip an incomplete restore view');
+  assert.equal(fs.readFileSync(projectsFile(), 'utf8'), 'not json', 'the projection is not overwritten');
 });
 
 test('R1 (rework attempt 2): CONSOLIDATION_TURN_PREFIX keeps all three fragments (ASI guard)', () => {
