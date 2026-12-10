@@ -22,16 +22,16 @@ import type { Policy } from '../config/schema.js';
 import { appendAuditLine } from '../core/audit-log.js';
 import { commitOps } from './commit.js';
 import { getTurnContext } from './turn-context.js';
-import { loadProfile, profileFilePath } from './store.js';
+import { applyOpsToDoc, authoritativeProjectsState, loadProfile, profileFilePath } from './store.js';
 import { materializeEvidence } from './shapes.js';
 import { MAX_CHAT_SEEDS_PER_RUN } from './consolidate.js';
 import { addSeed, seedsFilePath } from '../seeds/pool.js';
 import { PARTITIONS, type Evidence, type InboxItem, type Partition, type ProfileOp, type ProjectEvent, type Temporal } from './types.js';
 import {
   activeUntilOf,
+  applyProjectEvents,
   applyTouch,
   findProject,
-  loadProjectsState,
   MAX_TOUCHES_PER_RUN,
   PROJECT_SOURCES,
   type ProjectSource,
@@ -230,8 +230,9 @@ function buildPersonWriteTool(deps: ProfileToolDeps): unknown {
         const id = clean(a.id);
         if (!id) return fail('TOUCH 需要 id（用 person_read 查 projects 分区的条目）');
 
-        // ① 目标存在、在 projects 分区、仍有效、未结案 —— 一律从磁盘现读，不许缓存 doc。
-        const doc = loadProfile(ctx.guard, profileFilePath(ctx.dataDir));
+        // ① 目标存在、在 projects 分区、仍有效、未结案 —— 从本轮工作副本现读
+        //（本轮刚 ADD 的条目只在内存里；没有副本时读磁盘，校验仍以磁盘现状为起点）。
+        const doc = ctx.doc ?? loadProfile(ctx.guard, profileFilePath(ctx.dataDir));
         const entry = doc.partitions.projects?.entries.find((e) => e.id === id);
         if (!entry) {
           return fail(`TOUCH 目标不存在：${id}（用 person_read 查）`);
@@ -242,8 +243,23 @@ function buildPersonWriteTool(deps: ProfileToolDeps): unknown {
         if (entry.validTo !== null) {
           return fail(`TOUCH 目标已作废：${id}（validTo=${entry.validTo}）`, '作废条目不再续期，需要的话另起一条 ADD');
         }
-        const projectsState = loadProjectsState(ctx.guard, ctx.dataDir);
-        const project = projectsState.ok ? findProject(projectsState.state, id) : undefined;
+        // v2.5 B6: the projection is derived and may be missing/corrupt; judge
+        // against the journal rebuild instead of treating "unreadable" as "no
+        // such project" (which let a closed project be renewed while broken).
+        const auth = authoritativeProjectsState(ctx.guard, ctx.dataDir);
+        if (!auth.ok) {
+          // v2.5 B6: 重建不出来就 fail-closed，并把原因落审计（不许「读不出所以放行」）。
+          try {
+            appendAuditLine(deps.dataDir + '/logs/heartbeat.jsonl', {
+              event: 'project_touch_blocked',
+              runId: ctx.runId,
+              id,
+              reason: String(auth.reason ?? 'unreadable').slice(0, 160),
+            });
+          } catch { /* audit must never break the tool */ }
+          return fail(`项目状态不可读且无法从 journal 重建：${auth.reason ?? 'unknown'}`, '先让心跳跑一轮维护重建 projects-state.json，再续期');
+        }
+        const project = findProject(auth.state, id);
         if (project && project.closedAt !== null) {
           return fail(`TOUCH 目标已结案：${id}（closedAt=${project.closedAt}）`, '已结案的项目要先唤醒才能续期');
         }
@@ -287,33 +303,18 @@ function buildPersonWriteTool(deps: ProfileToolDeps): unknown {
           return fail(`本轮 TOUCH 已达上限（${MAX_TOUCHES_PER_RUN} 条），多余的不再收`, '剩余的留到下一轮');
         }
 
-        // 同笔提交：TOUCH 没有画像 op，项目事件单独走一次 commitOps（journal 一行）。
+        // v2.5 B3：TOUCH 不再自己提交。事件排进本轮缓冲，轮次收口时与同轮画像
+        // op 一起落成一条 journal 记录——同一文件、同一事务。
         const event: ProjectEvent = { type: 'touch', id, touches };
-        const outcome = commitOps(ctx.guard, ctx.dataDir, [], {
-          runId: ctx.runId,
-          policy: ctx.policy,
-          now: ctx.now,
-          ...(ctx.schema ? { schema: ctx.schema } : {}),
-          projectEvents: [event],
-        });
-        if (outcome.applied.length !== 0 || outcome.rejected.length !== 0) {
-          const reason = outcome.rejected[0]?.reason ?? 'store 拒绝了这条操作';
-          return fail(reason);
-        }
+        (ctx.pendingProjectEvents ??= []).push(event);
         ctx.touches = used + 1;
-        // 审计只写 ID / 来源 / evidence ref —— 绝不写画像正文或聊天正文。
-        try {
-          appendAuditLine(deps.dataDir + '/logs/heartbeat.jsonl', {
-            event: 'project_touch',
-            runId: ctx.runId,
-            id,
-            sources: touches.map((t) => t.source),
-            refs: touches.map((t) => t.ref),
-          });
-        } catch { /* audit must never break the tool */ }
-        // 活跃至现算，方便模型自检。
-        const summed = applyTouch(
-          project ?? {
+        ensureFlush(ctx);
+        // 成功审计不在缓冲时写（v2.5 rework R2）：账还没落盘，写「成功」就是
+        // 谎报。project_touch 由 ensureFlush 在 durable 提交成功之后逐条补写。
+        // 活跃至现算（按缓冲后的状态），方便模型自检。
+        const stateNow = applyProjectEvents(auth.state, ctx.pendingProjectEvents ?? []);
+        const summed = findProject(stateNow, id) ?? applyTouch(
+          {
             id,
             lastBySource: {},
             lastWanderedAt: null,
@@ -490,33 +491,108 @@ function quotaCheck(ctx: NonNullable<ReturnType<typeof getTurnContext>>): { ok: 
   return null;
 }
 
-/** ⑥ commitOps 单条结算：成功 → wrote+1；store 层拒绝 → 原样带回。 */
+/** ⑥ 单条结算（v2.5 B3）：先在内存副本上按 store 的同一套规则校验并应用，
+ *  成功就排进本轮缓冲；整轮在收口时一次 commitOps 落一条 journal。
+ *  store 层拒绝 → 原样带回，内存副本回滚（失败不烧配额、不留半截）。 */
 function settleProfileOp(
   ctx: NonNullable<ReturnType<typeof getTurnContext>>,
-  deps: ProfileToolDeps,
+  _deps: ProfileToolDeps,
   profileOp: ProfileOp,
   label: string,
 ): { ok: true; op: string; id?: string; changed: boolean; message: string } | { ok: false; reason: string; hint?: string; message: string } {
-  const outcome = commitOps(ctx.guard, ctx.dataDir, [profileOp], {
-    runId: ctx.runId,
-    policy: ctx.policy,
-    now: ctx.now,
-    ...(ctx.schema ? { schema: ctx.schema } : {}),
-  });
-  if (outcome.applied.length === 1) {
-    ctx.wrote += 1;
-    const id = outcome.applied[0]?.id;
-    return {
-      ok: true,
-      op: label,
-      ...(id ? { id } : {}),
-      changed: true,
-      message: `已写入画像（${label}${id ? ` id=${id}` : ''}）。用 person_read 可以马上核对。`,
-    };
+  const base = ctx.doc ?? loadProfile(ctx.guard, profileFilePath(ctx.dataDir));
+  const working = structuredClone(base);
+  const report = applyOpsToDoc(ctx.guard, ctx.dataDir, working, [profileOp], ctx.schema, ctx.policy, ctx.now);
+  if (report.applied.length !== 1) {
+    // rejected is counted once, in the execute wrapper — every ok:false lands there.
+    return fail(report.rejected[0]?.reason ?? 'store 拒绝了这条操作');
   }
-  // rejected is counted once, in the execute wrapper — every ok:false lands there.
-  const reason = outcome.rejected[0]?.reason ?? 'store 拒绝了这条操作';
-  return fail(reason);
+  ctx.doc = working;
+  (ctx.pendingOps ??= []).push(profileOp);
+  ctx.wrote += 1;
+  ensureFlush(ctx);
+  const id = profileOp.op === 'ADD'
+    ? profileOp.assignedId
+    : profileOp.op === 'UPDATE' || profileOp.op === 'INVALIDATE'
+      ? profileOp.id
+      : undefined;
+  return {
+    ok: true,
+    op: label,
+    ...(id ? { id } : {}),
+    changed: true,
+    message: `已写入画像（${label}${id ? ` id=${id}` : ''}）。用 person_read 可以马上核对。`,
+  };
+}
+
+/**
+ * v2.5 B3：把本轮缓冲落成「一条」journal 记录（画像 op + 项目事件同一事务）。
+ * 第一次写时挂到 turn 上下文上；endTurnContext 收口，或轮内任何直接
+ * commitOps（commit.ts 的钩子）触发。失败只审计不抛：journal 写失败本身是
+ * fail-closed（commitOps 抛），缓冲留着等下一次 flush，绝不留半截投影。
+ */
+function ensureFlush(ctx: NonNullable<ReturnType<typeof getTurnContext>>): void {
+  if (ctx.flushPending) return;
+  ctx.flushPending = () => {
+    if (ctx.flushing) return;
+    const ops = ctx.pendingOps ?? [];
+    const events = ctx.pendingProjectEvents ?? [];
+    if (ops.length === 0 && events.length === 0) return;
+    ctx.flushing = true;
+    try {
+      const outcome = commitOps(ctx.guard, ctx.dataDir, ops, {
+        runId: ctx.runId,
+        policy: ctx.policy,
+        now: ctx.now,
+        ...(ctx.schema ? { schema: ctx.schema } : {}),
+        ...(events.length > 0 ? { projectEvents: events } : {}),
+      });
+      if (outcome.rejected.length > 0) {
+        // The disk moved under the turn: the model was told ok, but the store
+        // refused it on the fresh read. The journal records intent AND the
+        // rejection; say so in the audit instead of pretending it landed.
+        try {
+          appendAuditLine(ctx.dataDir + '/logs/heartbeat.jsonl', {
+            event: 'profile_turn_flush_rejected',
+            runId: ctx.runId,
+            rejected: outcome.rejected.length,
+            reasons: outcome.rejected.map((r) => String(r.reason).slice(0, 80)),
+          });
+        } catch { /* audit must never break the flush */ }
+      } else {
+        // v2.5 rework R2: the TOUCH success audit lands here — only after the
+        // record is durably in the journal. Never at buffering time.
+        for (const ev of events) {
+          if (ev.type !== 'touch') continue;
+          try {
+            appendAuditLine(ctx.dataDir + '/logs/heartbeat.jsonl', {
+              event: 'project_touch',
+              runId: ctx.runId,
+              id: ev.id,
+              sources: ev.touches.map((t) => t.source),
+              refs: ev.touches.map((t) => t.ref),
+            });
+          } catch { /* audit must never break the flush */ }
+        }
+      }
+      ctx.pendingOps = [];
+      ctx.pendingProjectEvents = [];
+    } catch (e) {
+      try {
+        appendAuditLine(ctx.dataDir + '/logs/heartbeat.jsonl', {
+          event: 'profile_turn_flush_failed',
+          runId: ctx.runId,
+          error: String(e).slice(0, 160),
+          ops: ops.length,
+          projectEvents: events.length,
+        });
+      } catch { /* audit must never break the flush */ }
+      // Keep the buffer: a failed journal write landed nothing (fail-closed), so
+      // a later flush may still commit it. Never leave a partial projection.
+    } finally {
+      ctx.flushing = false;
+    }
+  };
 }
 
 /** `person_read` — 写完立刻看见结果，写歪了自己发现。不是检索工具：按分区 /
@@ -573,7 +649,9 @@ function buildPersonReadTool(deps: ProfileToolDeps): unknown {
       if (partitionRaw && !(PARTITIONS as readonly string[]).includes(partitionRaw)) {
         return fail(`partition 不合法：${partitionRaw}`, `合法分区只有四个：${PARTITIONS.join(' / ')}`);
       }
-      const doc = loadProfile(deps.guard, profileFilePath(deps.dataDir));
+      // v2.5 B3: inside a turn the buffered writes are not on disk yet — read
+      // the turn's working copy so "写完立刻看见" still holds.
+      const doc = getTurnContext()?.doc ?? loadProfile(deps.guard, profileFilePath(deps.dataDir));
       const keyword = clean(a.keyword).toLowerCase();
       const includeInvalidated = a.includeInvalidated === true;
       let rows = PARTITIONS.flatMap((p) =>

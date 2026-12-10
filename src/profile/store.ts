@@ -427,16 +427,25 @@ export function replayJournal(guard: PathGuard, dataDir: string, opts: ReplayOpt
   // batch is a bad batch whether or not it was folded yet).
   let projects = opts.projects ? opts.projects.state : projectsBasepoint(snap);
   const projectsAfterTs = opts.projects?.after;
+  // Shard record COUNTS stay unreported (the snapshot already folded them),
+  // but a bad record inside a shard is a bad batch exactly like one in the live
+  // journal — the completeness判据 downstream must see it. One shared stats
+  // object: a fresh one per shard silently dropped those counts.
+  const shardStats = { records: 0, truncatedTail: 0, badRecords: 0, isLive: false };
+  let unreadableShards = 0;
   for (const file of listArchiveFiles(guard, dataDir)) {
     try {
-      // shard record counts are not reported (the snapshot already folded
-      // them); only the live journal's torn tail is meaningful.
-      projects = replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, { records: 0, truncatedTail: 0, badRecords: 0, isLive: false }, untilTs, projects, projectsAfterTs);
-    } catch { /* unreadable shard: skip */ }
+      projects = replayText(doc, fs.readFileSync(path.join(dataDir, file), 'utf8'), baselineTs, shardStats, untilTs, projects, projectsAfterTs);
+    } catch {
+      // A shard we cannot read is missing history, not "no history": count it
+      // so every completeness判据 downstream sees the hole (R5).
+      unreadableShards += 1;
+    }
   }
+  stats.badRecords += shardStats.badRecords;
   stats.isLive = true;
   projects = replayText(doc, readText(guard, journalFilePath(dataDir), ''), baselineTs, stats, untilTs, projects, projectsAfterTs);
-  return { doc, truncatedTail: stats.truncatedTail, records: stats.records, badRecords: stats.badRecords, projects };
+  return { doc, truncatedTail: stats.truncatedTail, records: stats.records, badRecords: stats.badRecords, unreadableShards, projects };
 }
 
 /** Every plaintext journal text in chronological order: archive shards first,
@@ -556,9 +565,18 @@ export function applyOpsToDoc(
         rejected.push({ op, reason: `partition ${op.partition} at cap (${policy.profile.partitionCap}); converge first` });
         continue;
       }
-      dbSeq += 1;
+      // v2.5 B3: the turn buffers ops in memory and re-applies them on top of a
+      // FRESH disk read at turn close. Re-applying an op that already carries an
+      // id (assigned by the first pass) must reuse it — otherwise the id the
+      // model was told, and any later UPDATE in the same turn citing it, would
+      // point at an entry that no longer exists.
+      let assigned = op.assignedId;
+      if (!assigned) {
+        dbSeq += 1;
+        assigned = `p${dbSeq.toString(36)}${randomUUID().slice(0, 4)}`;
+      }
       const entry: ProfileEntry = {
-        id: `p${dbSeq.toString(36)}${randomUUID().slice(0, 4)}`,
+        id: assigned,
         partition: op.partition,
         topic: op.topic,
         subTopic: op.subTopic,
@@ -792,18 +810,62 @@ function writeProjectsProjectionUnlocked(
 
   try {
     const loaded = loadProjectsState(guard, dataDir);
-    let base = loaded.state;
     if (!loaded.ok) {
-      // Unreadable state: the journal is the authority, so an empty base is
-      // safe — but say so, because the projection is now behind on history.
+      // v2.5 B6 (2026-12-09): an unreadable projection is a DERIVED view that
+      // lied — the journal is the authority, so rebuild from it instead of
+      // continuing on an empty base. Continuing empty (the old behaviour)
+      // dropped every historical project from the view and restarted seq at
+      // 1, which made closed projects look unknown (and thus touchable) until
+      // the next full heal.
+      //
+      // The rebuild is the state AS OF NOW: the journal already carries THIS
+      // record (journal first, projection second), so replaying it lands the
+      // current events exactly once — never apply them on top again. A restore
+      // in effect defines the wanted view (as-of + everything written since),
+      // so honour it instead of resurrecting the events the restore undid.
       appendAuditLine(path.join(dataDir, 'logs', 'heartbeat.jsonl'), {
         event: 'projects_state_rebuild_pending',
         runId: record.runId,
         reason: String(loaded.reason ?? (loaded.exists ? 'unreadable' : 'missing')).slice(0, 160),
       });
-      base = emptyProjectsState();
+      const restored = restoreInEffect(guard, dataDir);
+      if (restored) {
+        // R5: the restore view goes through the same completeness gate — an
+        // incomplete as-of state must never be written as a clean projection.
+        if (!restored.ok) {
+          audit({
+            event: 'projects_state_rebuild_incomplete',
+            runId: record.runId,
+            view: 'restore',
+            truncatedTail: restored.truncatedTail,
+            badRecords: restored.badRecords,
+            unreadableShards: restored.unreadableShards,
+          });
+          return false;
+        }
+        saveProjectsState(guard, dataDir, restored.projects);
+        return true;
+      }
+      const replayed = replayJournal(guard, dataDir);
+      // Same completeness判据 as authoritativeProjectsState (R1): an incomplete
+      // replay must NOT be written as if it were a clean as-of state. Report
+      // the write as skipped and leave the heal to syncProjectsState.
+      const bad = replayed.badRecords ?? 0;
+      const unreadable = replayed.unreadableShards ?? 0;
+      if (replayed.truncatedTail > 0 || bad > 0 || unreadable > 0) {
+        audit({
+          event: 'projects_state_rebuild_incomplete',
+          runId: record.runId,
+          truncatedTail: replayed.truncatedTail,
+          badRecords: bad,
+          unreadableShards: unreadable,
+        });
+        return false;
+      }
+      saveProjectsState(guard, dataDir, replayed.projects);
+      return true;
     }
-    const reduced = applyProjectEvents(base, events);
+    const reduced = applyProjectEvents(loaded.state, events);
     saveProjectsState(guard, dataDir, { ...reduced, seq: reduced.seq + 1 });
     return true;
   } catch (e) {
@@ -869,6 +931,9 @@ export interface ReplayResult {
   records: number;
   /** Journal lines that neither parsed nor replayed (counted, never fatal). */
   badRecords?: number;
+  /** Archive shards that could not be read at all (R5): a hole in the story,
+   *  not an empty shard — completeness判据 treats > 0 as incomplete. */
+  unreadableShards?: number;
   /** v2.5: the project state as replayed off the same basepoint/window as
    *  `doc`. Always present — an empty state (seq 0) means "no project events in
    *  this window", never "unknown". This is the ONLY authoritative read path
@@ -1372,21 +1437,112 @@ export function readRestoreMarker(guard: PathGuard, dataDir: string): { untilTs:
 export function restoreInEffect(
   guard: PathGuard,
   dataDir: string,
-): { projects: ProjectsState; untilTs: number } | null {
+): {
+  projects: ProjectsState;
+  untilTs: number;
+  /** false = one of the two replays is incomplete (torn tail / bad records /
+   *  unreadable shard): the restore view is NOT authoritative (R5). */
+  ok: boolean;
+  truncatedTail: number;
+  badRecords: number;
+  unreadableShards: number;
+} | null {
   const marker = readRestoreMarker(guard, dataDir);
   if (marker === null) return null;
   const after = marker.at ?? marker.untilTs;
   try {
-    const asOf = replayJournal(guard, dataDir, { untilTs: marker.untilTs }).projects;
-    const expected = replayJournal(guard, dataDir, {
-      projects: { state: asOf, after },
-    }).projects;
-    return { projects: expected, untilTs: marker.untilTs };
+    // Both replays decide what the restore view SAYS, so both decide whether
+    // it is complete: a torn tail in either one is a hole in the story.
+    const asOfReplay = replayJournal(guard, dataDir, { untilTs: marker.untilTs });
+    const expectedReplay = replayJournal(guard, dataDir, {
+      projects: { state: asOfReplay.projects, after },
+    });
+    const truncatedTail = asOfReplay.truncatedTail + expectedReplay.truncatedTail;
+    const badRecords = (asOfReplay.badRecords ?? 0) + (expectedReplay.badRecords ?? 0);
+    const unreadableShards = (asOfReplay.unreadableShards ?? 0) + (expectedReplay.unreadableShards ?? 0);
+    return {
+      projects: expectedReplay.projects,
+      untilTs: marker.untilTs,
+      ok: truncatedTail === 0 && badRecords === 0 && unreadableShards === 0,
+      truncatedTail,
+      badRecords,
+      unreadableShards,
+    };
   } catch {
     return null;
   }
 }
 
+export interface AuthoritativeProjectsState {
+  /** The best project view the disk can offer. When ok is false this is the
+   *  empty state and MUST NOT be treated as "no such project". */
+  state: ProjectsState;
+  /** false = the authoritative story is INCOMPLETE, not merely unreadable: the
+   *  projection is unusable AND the replay that replaces it reported a torn
+   *  tail, bad records or unreadable shards (a restore-in-effect view counts
+   *  the same way). The caller must fail closed rather than guess. */
+  ok: boolean;
+  /** true = the disk projection was unusable and the state came from the journal. */
+  rebuilt: boolean;
+  reason?: string;
+}
+
+/**
+ * The project state a VALIDATOR should judge against (v2.5 B6, 2026-12-09).
+ *
+ * projects-state.json is a derived projection and may be missing/corrupt at any
+ * moment; reading it raw and treating "no project" as "not closed" lets a TOUCH
+ * renew a closed project for as long as the file stays broken. The journal is
+ * the authority, so this returns the disk view when it parses and REBUILDS it
+ * (full replay, restore-aware -- the same wanted view syncProjectsState uses)
+ * when it does not. It never writes: the write path heals the file itself
+ * (writeProjectsProjectionUnlocked / syncProjectsState), and a validator must
+ * not take the profile lock just to look.
+ */
+export function authoritativeProjectsState(
+  guard: PathGuard,
+  dataDir: string,
+): AuthoritativeProjectsState {
+  const disk = loadProjectsState(guard, dataDir);
+  if (disk.ok) return { state: disk.state, ok: true, rebuilt: false, ...(disk.reason ? { reason: disk.reason } : {}) };
+  const why = '投影不可读：' + (disk.reason ?? 'unknown');
+  try {
+    // A restore in effect IS the authority (as-of + everything since) — no
+    // replay needed, and its completeness was decided when the restore landed.
+    const restored = restoreInEffect(guard, dataDir);
+    if (restored) {
+      // R5: a restore view is only authoritative when BOTH of its replays were
+      // complete — otherwise it is a story with a hole and must fail closed.
+      if (!restored.ok) {
+        return {
+          state: emptyProjectsState(),
+          ok: false,
+          rebuilt: false,
+          reason: `${why}；journal 不完整（restore 视图）：truncatedTail=${restored.truncatedTail} / badRecords=${restored.badRecords} / unreadableShards=${restored.unreadableShards}`,
+        };
+      }
+      return { state: restored.projects, ok: true, rebuilt: true, reason: why };
+    }
+    const replayed = replayJournal(guard, dataDir);
+    // v2.5 rework R1: a replay that dropped records is NOT a clean rebuild.
+    // truncatedTail/badRecords/unreadableShards > 0 means the authoritative
+    // story is incomplete, and TOUCH must fail closed instead of续期 on a
+    // half-history.
+    const bad = replayed.badRecords ?? 0;
+    const unreadable = replayed.unreadableShards ?? 0;
+    if (replayed.truncatedTail > 0 || bad > 0 || unreadable > 0) {
+      return {
+        state: emptyProjectsState(),
+        ok: false,
+        rebuilt: false,
+        reason: `${why}；journal 不完整：truncatedTail=${replayed.truncatedTail} / badRecords=${bad} / unreadableShards=${unreadable}`,
+      };
+    }
+    return { state: replayed.projects, ok: true, rebuilt: true, reason: why };
+  } catch (e) {
+    return { state: emptyProjectsState(), ok: false, rebuilt: false, reason: why + '；journal 重放失败：' + String(e).slice(0, 120) };
+  }
+}
 /** Does any journal text mention a project event array? The live journal is a
  *  single decrypt; a plaintext record always names the key literally, so this
  *  is a cheap pre-filter, not a parser. */
@@ -1493,6 +1649,9 @@ export function syncProjectsState(
       // while new work keeps landing. force skips this entirely.
       const restored = restoreInEffect(guard, dataDir);
       if (restored) {
+        // R5: never heal the projection to a restore view that is itself
+        // incomplete — skip (state 'failed') and let the next beat retry.
+        if (!restored.ok) return { action: 'failed', reason: 'restore in effect but journal incomplete' };
         return reconcileAgainst(guard, dataDir, disk, restored.projects, 'restore in effect', audit, opts.lockWaitMs);
       }
     }

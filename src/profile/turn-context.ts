@@ -13,7 +13,7 @@
 import type { PathGuard } from '../core/path-guard.js';
 import type { Policy } from '../config/schema.js';
 import type { ProfileSchema } from './schema.js';
-import type { InboxItem } from './types.js';
+import type { InboxItem, ProfileDoc, ProfileOp, ProjectEvent } from './types.js';
 
 export interface TurnContext {
   runId: string;
@@ -40,6 +40,25 @@ export interface TurnContext {
   /** person_write calls rejected this turn (tool-level + apply-level), for the
    *  settlement audit line. */
   rejected: number;
+  /** v2.5 B3 (2026-12-09): profile ops buffered this turn. The whole turn lands
+   *  as ONE journal record at close — the same transaction as this turn's
+   *  project events. Optional so construction sites outside this module keep
+   *  compiling; readers use `?? []`. */
+  pendingOps?: ProfileOp[];
+  /** v2.5 B3: project events buffered this turn (TOUCH today). They ride the
+   *  SAME journal record as pendingOps, never a commit of their own. */
+  pendingProjectEvents?: ProjectEvent[];
+  /** Working copy of profile.json for in-turn readback and follow-up validation
+   *  (UPDATE / TOUCH of an entry ADDed earlier this turn). Loaded lazily from
+   *  disk on the first write, so validation still starts from disk truth; the
+   *  close re-reads and re-applies under the profile lock. */
+  doc?: ProfileDoc;
+  /** Registered by the writer with the first buffered write; endTurnContext
+   *  calls it exactly once to land the turn's transaction. Must never throw. */
+  flushPending?: () => void;
+  /** Re-entrancy guard: the flush itself goes through commitOps, which must not
+   *  flush this turn a second time. */
+  flushing?: boolean;
 }
 
 let active: TurnContext | null = null;
@@ -59,9 +78,20 @@ export function getTurnContext(): TurnContext | undefined {
 }
 
 /** Close the turn. Only the owner runId may close it: a stale finally from an
- *  aborted run must not tear down the turn that legitimately replaced it. */
+ *  aborted run must not tear down the turn that legitimately replaced it.
+ *
+ *  v2.5 B3: closing the turn LANDS the buffered writes as one journal record
+ *  (one file, one transaction). The context is detached BEFORE the flush so a
+ *  commitOps call inside it cannot see this turn and recurse. The writer's
+ *  flush never throws — a beat must not die in a finally block. */
 export function endTurnContext(runId: string): void {
   if (active && active.runId === runId) {
+    const ctx = active;
     active = null;
+    try {
+      ctx.flushPending?.();
+    } catch {
+      /* the writer audits its own failure; never kill the caller's finally */
+    }
   }
 }
