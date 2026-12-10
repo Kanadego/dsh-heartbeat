@@ -15,11 +15,12 @@ import { createPathGuard } from '../src/core/path-guard.js';
 import { loadPolicy } from '../src/config/load.js';
 import type { Policy } from '../src/config/schema.js';
 import { appendAuditLine, readAuditLines } from '../src/core/audit-log.js';
-import { buildProjectsTool, isProjectsHomeSession, type ProjectsToolDeps } from '../src/profile/projects-tool.js';
+import { buildProjectsTool, isProjectsCompanionSession, type ProjectsToolDeps } from '../src/profile/projects-tool.js';
 import { commitOps } from '../src/profile/commit.js';
 import { journalFilePath, loadProfile, profileFilePath, replayJournal } from '../src/profile/store.js';
 import { loadProfileSchema } from '../src/profile/schema.js';
-import { loadProjectsState, PROJECTS_STATE_FILE, PROJECTS_TTL_DAYS } from '../src/profile/projects.js';
+import { loadProjectsState, statusOf, PROJECTS_STATE_FILE, PROJECTS_TTL_DAYS } from '../src/profile/projects.js';
+import { addBinding } from '../src/core/bindings.js';
 import { createProfileTools } from '../src/profile/person-tool.js';
 import { beginTurnContext, endTurnContext, type TurnContext } from '../src/profile/turn-context.js';
 
@@ -27,6 +28,8 @@ function endTurn(ctx: TurnContext): void {
   endTurnContext(ctx.runId);
 }
 import { writeBeatState } from '../src/core/orchestrator/home/beat-state.js';
+import { apply } from '../src/index.js';
+import { resetRuntimeForTest } from '../src/core/runtime.js';
 import { saveJson } from '../src/vault/vault.js';
 import type { InboxItem } from '../src/profile/types.js';
 
@@ -353,14 +356,52 @@ test('wake: 缺 id → ok:false', async () => {
   assert.match(r.reason ?? '', /wake 需要 id/);
 });
 
-test('wake: 未结案的 id → ok:false，磁盘不变', async () => {
+test('wake: active → 幂等 ok/changed:false，磁盘不变', async () => {
   const id = seedProjectEntry();
   touchProject(id);
   const before = snapshot();
   const r = result(await tool.execute({ action: 'wake', id }));
-  assert.equal(r.ok, false);
-  assert.match(r.reason ?? '', /该项目未结案，无需唤醒/);
-  assert.deepEqual(snapshot(), before);
+  assert.equal(r.ok, true, '活跃项目唤醒是幂等 ok，不是失败');
+  assert.equal(r.changed, false);
+  assert.match(r.message ?? '', /正活跃，无需续期/);
+  assert.deepEqual(snapshot(), before, '活跃项目 wake 不写任何东西');
+});
+
+test('wake: dormant → 写 hand 来源 TOUCH 续期，statusOf 变 active 且 lastBySource.hand 更新', async () => {
+  const id = seedProjectEntry();
+  touchProject(id, NOW); // chat 来源：NOW + 14d 到期
+  const wakeAt = NOW + (PROJECTS_TTL_DAYS + 1) * DAY_MS;
+  now = wakeAt;
+  const dormant = result(await tool.execute({ action: 'list' }));
+  assert.equal(dormant.rows![0]!.status, 'dormant', '前提：拨过 TTL');
+
+  const r = result(await tool.execute({ action: 'wake', id }));
+  assert.equal(r.ok, true);
+  assert.equal(r.changed, true);
+  assert.match(r.message ?? '', /已续期/);
+
+  // journal（权威）：一条 touch，来源 hand、时间取代码时间（getNow）、ref=chat-tool。
+  const replayed = replayJournal(guard, paths.dataDir);
+  const project = replayed.projects.projects.find((p) => p.id === id)!;
+  assert.equal(project.lastBySource.hand, iso(wakeAt), 'hand 来源必须落 wake 时的代码时间');
+  assert.equal(project.lastBySource.chat, iso(NOW), '其它来源不动');
+  assert.equal(project.closedAt, null);
+
+  // 投影跟上：lastBySource.hand 更新、statusOf 回到 active。
+  const disk = loadProjectsState(guard, paths.dataDir);
+  const row = disk.state.projects.find((p) => p.id === id)!;
+  assert.equal(row.lastBySource.hand, iso(wakeAt));
+  assert.equal(statusOf(row, wakeAt, guard, paths.dataDir), 'active');
+  const list = result(await tool.execute({ action: 'list' }));
+  assert.equal(list.rows![0]!.status, 'active');
+
+  // 审计：project_refresh 一行，只写 id/by，绝不写正文。
+  const lines = audit().filter((l) => l.event === 'project_refresh');
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]!.id, id);
+  assert.equal(lines[0]!.by, 'chat-tool');
+  const rawAudit = fs.readFileSync(path.join(paths.dataDir, 'logs', 'heartbeat.jsonl'), 'utf8');
+  assert.ok(!rawAudit.includes('MARKER-PROJECTS-BODY'), '续期审计绝不写项目正文');
 });
 
 test('wake: 投影里没有的 id 也按未结案拒绝，磁盘不变', async () => {
@@ -405,61 +446,119 @@ test('wake: closed → active（journal 有 wake 事件、投影 closedAt 清空
   void closedAt;
 });
 
-// ── 四、门禁（P0-3）──────────────────────────────────────────────────────
+// ── 四、门禁（P0-3）：bindings 目标会话，不是引擎室 ─────────────────────
+//
+// 规格来源 DESIGN-NEXT §9-B7/B9：结案/唤醒属于陪伴会话（bindings.json 的
+// observe/deliver 目标），引擎室（homeSessionId）不得结案或唤醒。旧用例
+// 直接构造 home 会话，把错误门禁钉成了正确——这里按真实 bindings fixture
+// （settings/bindings.json 的真实写入函数 addBinding）改写。
 
-test('门禁: session 存在但不满足（非 home 会话）→ ok:false 且 onBlocked 被调', async () => {
-  const blocked: (string | null)[] = [];
-  const gated = buildProjectsTool({
+function gateTool(seen: (string | null)[] = []) {
+  return buildProjectsTool({
     ...deps,
-    isHomeSession: (session) => isProjectsHomeSession(guard, paths, session),
-    onBlocked: (sessionId) => { blocked.push(sessionId); },
-  }) as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-  // 没写 beat state：homeSessionId 为 null，任何 id 都不匹配
-  const r = result(await gated.execute({ action: 'list' }, { agent: { session: { id: 'sess-other' } } }));
-  assert.equal(r.ok, false);
-  assert.match(r.reason ?? '', /只在陪伴主会话可用/);
-  assert.deepEqual(blocked, ['sess-other']);
-});
-
-test('门禁: home 会话放行；home 但子代理 → 拒绝（when 里的 isSubagentSession 一线）', async () => {
-  writeBeatState(guard, paths, { sessionId: 'sess-home' });
-  const seen: (string | null)[] = [];
-  const gated = buildProjectsTool({
-    ...deps,
-    isHomeSession: (session) => isProjectsHomeSession(guard, paths, session),
+    isCompanionSession: (session) => isProjectsCompanionSession(guard, paths, session),
     onBlocked: (sessionId) => { seen.push(sessionId); },
   }) as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+}
 
-  // 普通 home 会话：放行
-  const ok = result(await gated.execute({ action: 'list' }, { agent: { session: { id: 'sess-home' } } }));
-  assert.equal(ok.ok, true);
+test('门禁: bindings.json 里的目标会话（deliver 或 observe）放行', async () => {
+  addBinding(guard, paths.settingsDir, 'sess-companion', { deliver: true });
+  addBinding(guard, paths.settingsDir, 'sess-observe', { deliver: false, observe: true });
+  const seen: (string | null)[] = [];
+  const gated = gateTool(seen);
+
+  const deliver = result(await gated.execute({ action: 'list' }, { agent: { session: { id: 'sess-companion' } } }));
+  assert.equal(deliver.ok, true, 'deliver 目标会话必须可用');
+  const observe = result(await gated.execute({ action: 'list' }, { agent: { session: { id: 'sess-observe' } } }));
+  assert.equal(observe.ok, true, 'observe 目标会话也必须可用');
   assert.deepEqual(seen, []);
+});
 
-  // header 标成子代理：拒绝（isProjectsHomeSession 的第三条支路）
+test('门禁: 未绑定的会话 → 拒绝且 onBlocked 被调', async () => {
+  const blocked: (string | null)[] = [];
+  const gated = gateTool(blocked);
+  const r = result(await gated.execute({ action: 'list' }, { agent: { session: { id: 'sess-unbound' } } }));
+  assert.equal(r.ok, false);
+  assert.match(r.reason ?? '', /只在陪伴主会话可用/);
+  assert.deepEqual(blocked, ['sess-unbound']);
+});
+
+test('门禁: home 会话即使被绑定（extraTools 场景）也一律拒绝——homeSessionId 硬约束', async () => {
+  writeBeatState(guard, paths, { sessionId: 'sess-home' });
+  // 故意把引擎室也写进 bindings：绑定不是放行条件，硬约束优先。
+  addBinding(guard, paths.settingsDir, 'sess-home', { deliver: true, observe: true });
+  const blocked: (string | null)[] = [];
+  const gated = gateTool(blocked);
+  const r = result(await gated.execute({ action: 'list' }, { agent: { session: { id: 'sess-home' } } }));
+  assert.equal(r.ok, false, '引擎室不得结案/唤醒，哪怕被 extraTools 塞进 projects');
+  assert.match(r.reason ?? '', /只在陪伴主会话可用/);
+  assert.deepEqual(blocked, ['sess-home'], 'home 会话被拒也要审计');
+});
+
+test('门禁: 绑定会话但标成子代理 → 拒绝', async () => {
+  addBinding(guard, paths.settingsDir, 'sess-companion', { deliver: true });
+  const seen: (string | null)[] = [];
+  const gated = gateTool(seen);
   const bad = result(await gated.execute({ action: 'list' }, {
-    agent: { session: { id: 'sess-home', header: { origin: 'subagent' } } },
+    agent: { session: { id: 'sess-companion', header: { origin: 'subagent' } } },
   }));
   assert.equal(bad.ok, false);
   assert.match(bad.reason ?? '', /只在陪伴主会话可用/);
-  assert.deepEqual(seen, ['sess-home']);
+  assert.deepEqual(seen, ['sess-companion']);
 });
 
 test('门禁: session 缺失（直调/测试）→ 放行', async () => {
   const r = result(await tool.execute({ action: 'list' }));
   assert.equal(r.ok, true, '本文件全部用例都是无 exec 直调，能到这里就是放行');
-  // 显式再钉一次：deps 带 isHomeSession 但 exec 无 session
+  // 显式再钉一次：deps 带 isCompanionSession 但 exec 无 session
   const gated = buildProjectsTool({
     ...deps,
-    isHomeSession: () => false,
+    isCompanionSession: () => false,
   }) as { execute(args: unknown, exec?: unknown): Promise<unknown> };
   const r2 = result(await gated.execute({ action: 'list' }));
   assert.equal(r2.ok, true);
 });
 
-test('门禁: home 会话但 homeSessionId 为 null（beat 未出）→ 拒绝', async () => {
-  // 不写 beat state；session 有 id 但 homeSessionId()===null
-  assert.equal(isProjectsHomeSession(guard, paths, { id: 'sess-anything' }), false);
-  assert.equal(isProjectsHomeSession(guard, paths, undefined), false);
+test('门禁判定函数：undefined / 未绑定 / 绑定 / 子代理 / home 五路', () => {
+  assert.equal(isProjectsCompanionSession(guard, paths, undefined), false);
+  assert.equal(isProjectsCompanionSession(guard, paths, { id: 'sess-anything' }), false, 'beat 未出、也无绑定');
+  addBinding(guard, paths.settingsDir, 'sess-anything', { deliver: true });
+  assert.equal(isProjectsCompanionSession(guard, paths, { id: 'sess-anything' }), true);
+  assert.equal(
+    isProjectsCompanionSession(guard, paths, { id: 'sess-anything', header: { origin: 'subagent' } } as { id?: string }),
+    false,
+    '绑定会话也要排除子代理',
+  );
+  writeBeatState(guard, paths, { sessionId: 'sess-home' });
+  addBinding(guard, paths.settingsDir, 'sess-home', { deliver: true });
+  assert.equal(isProjectsCompanionSession(guard, paths, { id: 'sess-home' }), false, 'home 绑定也拒绝');
+});
+
+test('源码守卫：index.ts 的 when 必须走绑定判定，projects-tool 的允许条件必须来自 bindings', () => {
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const indexSrc = fs.readFileSync(path.join(repoRoot, 'src', 'index.ts'), 'utf8');
+  const start = indexSrc.indexOf("registerGlobalTool(\n      'projects'");
+  assert.ok(start > 0, 'index.ts 的 projects 注册块必须存在');
+  // 注册块的 when 是 `(context) => projectsAllowed(...)`；判定本身在紧邻的
+  // projectsAllowed 定义里。两处一起看，才算守住「when 走绑定判定」。
+  const allowedStart = indexSrc.lastIndexOf('const projectsAllowed', start);
+  assert.ok(allowedStart > 0, 'projectsAllowed 定义必须存在');
+  const head = indexSrc.slice(allowedStart, start + 1200);
+  assert.match(head, /isProjectsCompanionSession\(guard, paths, session\)/, 'when 必须走陪伴会话判定');
+  assert.match(head, /\(context\) => projectsAllowed\(/, 'when 必须调用 projectsAllowed');
+  assert.doesNotMatch(head, /isProjectsHomeSession/);
+  assert.doesNotMatch(head, /homeSessionId/, 'when 不得把 homeSessionId 当允许条件');
+
+  const toolSrc = fs.readFileSync(path.join(repoRoot, 'src', 'profile', 'projects-tool.ts'), 'utf8');
+  const fnStart = toolSrc.indexOf('export function isProjectsCompanionSession');
+  assert.ok(fnStart > 0, '门禁函数必须存在');
+  const fnEnd = toolSrc.indexOf('\n}', fnStart);
+  assert.ok(fnEnd > fnStart);
+  const fnBody = toolSrc.slice(fnStart, fnEnd + 2);
+  assert.match(fnBody, /loadBindings\(guard, paths\.settingsDir\)\.bindings/, '允许条件必须来自 bindings.json');
+  assert.match(fnBody, /b\.observe \|\| b\.deliver|b\.deliver \|\| b\.observe/, 'observe/deliver 任一为 true');
+  assert.match(fnBody, /if \(session\.id === homeSessionId\(guard, paths\)\) return false;/, 'home 只能是硬拒绝');
+  assert.doesNotMatch(fnBody, /return !!session\?\.id/, '不许退回旧的 home-only 允许式');
 });
 
 // ── 五、未知 action ──────────────────────────────────────────────────────
@@ -470,4 +569,81 @@ test('未知 action → ok:false', async () => {
   assert.equal(r.ok, false);
   assert.match(r.reason ?? '', /未知 action/);
   assert.deepEqual(snapshot(), before);
+});
+
+// ── 六、注册接线行为：删掉 index.ts 的 projects 注册块必须红 ────────────────
+//
+// Rework attempt 2（评审打回）：上一版的源码文本守卫在「整段注册块被注释掉」
+// 时仍然通过（文本还在）。这里用最小 fake ctx 真跑一次 apply()，从宿主
+// register 的 options.when 与工具 execute 两条路径验证：projects 确实被注册，
+// 且 when / execute 共用同一套「陪伴会话」判定。
+// 变异判据：注释掉 src/index.ts 的 registerGlobalTool('projects', ...) 整块
+// → 本用例第一句 assert 变红（见提交 note 的 M5）。
+
+test('注册接线：apply() 真的注册 projects，when 与 execute 都按陪伴会话门禁（删注册块必须红）', async () => {
+  const homeId = 'sess-home-reg-wiring';
+  const companionId = 'sess-companion-reg-wiring';
+  writeBeatState(guard, paths, { sessionId: homeId });
+  addBinding(guard, paths.settingsDir, companionId, { deliver: true });
+
+  interface RegisteredTool {
+    def: { name?: string; execute?: (args: unknown, exec?: unknown) => Promise<unknown> };
+    options?: { when?: (context: unknown) => boolean };
+  }
+  const registered: RegisteredTool[] = [];
+  const injected: Array<{ services: string[]; callback: (scoped: unknown) => void }> = [];
+  const hostTools = {
+    schemas: () => [] as Array<{ name?: string }>,
+    register(def: RegisteredTool['def'], options?: RegisteredTool['options']) {
+      registered.push({ def, options });
+      return () => {};
+    },
+  };
+  const fakeCtx = {
+    get: () => undefined,
+    inject(services: string[], callback: (scoped: unknown) => void) {
+      injected.push({ services, callback });
+    },
+    on: () => () => {},
+    effect: () => () => {},
+    logger: {
+      info() { throw new Error('stop the scheduler: no beat timer in tests'); },
+      warn() { /* quiet */ },
+      error() { /* quiet */ },
+      debug() { /* quiet */ },
+    },
+  };
+  try {
+    assert.throws(
+      () => apply(fakeCtx as never, { dataDir: paths.dataDir, installPreset: false }),
+      /stop the scheduler/,
+      'apply 必须在起调度器前停住（注册块都在它前面）',
+    );
+    for (const { services, callback } of injected) {
+      if (services.length === 1 && services[0] === 'tools') callback({ tools: hostTools });
+    }
+    const projects = registered.find((r) => r.def.name === 'projects');
+    assert.ok(projects, 'apply() 必须注册 projects 工具——删掉 index.ts 的注册块这里必须红');
+    const when = projects.options?.when;
+    assert.equal(typeof when, 'function', 'projects 注册必须带 when 门禁');
+    const gated = when as (context: unknown) => boolean;
+    assert.equal(gated({ agent: { session: { id: companionId } } }), true, 'bindings 目标（陪伴会话）必须放行');
+    assert.equal(gated({ agent: { session: { id: homeId } } }), false, '引擎室必须拒绝（hard reject）');
+    assert.equal(gated({ agent: { session: { id: 'sess-sub', header: { origin: 'subagent' } } } }), false, '子代理必须拒绝');
+    assert.equal(gated({ agent: {} }), false, '无会话必须拒绝');
+
+    const companionRun = await projects.def.execute!(
+      { action: 'list' },
+      { agent: { session: { id: companionId } } },
+    ) as { ok?: boolean };
+    assert.equal(companionRun.ok, true, '陪伴会话执行期必须放行');
+    const homeRun = await projects.def.execute!(
+      { action: 'list' },
+      { agent: { session: { id: homeId } } },
+    ) as { ok?: boolean; reason?: string };
+    assert.equal(homeRun.ok, false, '引擎室执行期必须拒绝（deps.isCompanionSession 同一把锁）');
+    assert.match(homeRun.reason ?? '', /只在陪伴主会话可用/);
+  } finally {
+    resetRuntimeForTest();
+  }
 });

@@ -1675,6 +1675,30 @@ function renderWalk(regComp) {
   projectsListValue = null;
 }
 
+{
+  // ── B2：休眠行也要有「唤醒」按钮（DESIGN-NEXT §9-B9 手动续期）──
+  projectsListValue = {
+    projects: [{ id: "p-dormant", status: "dormant", topic: "休眠", subTopic: "续期", content: "休眠项目手动续期", activeUntil: "2026-01-01T00:00:00.000Z", closedAt: null, closedBy: null }],
+    counts: { active: 0, dormant: 1, closed: 0 },
+  };
+  const bW = boot({ connection: true, locale: false });
+  const mW = await mountPage(bW.state.regComp, "profile");
+  check(!mW.err, "B2: dormant fixture 挂载不抛错：" + (mW.err && (mW.err.message || mW.err)));
+  const wD = renderWalk(bW.state.regComp);
+  const wakeDormant = wD.nodes.find((n) => n.type === "button" && textOf(n) === "唤醒");
+  check(wakeDormant, "B2: dormant 行应有「唤醒」按钮（文案复用 projects.wake）");
+  const closeDormant = wD.nodes.find((n) => n.type === "button" && textOf(n) === "结案");
+  check(closeDormant, "B2: dormant 行的「结案」按钮不受影响");
+  const wakeCallsD = bW.state.projectsWakeCalls;
+  if (wakeDormant) {
+    wakeDormant.props.onClick();
+    await settlePage(bW.state.regComp, "B2 dormant wake");
+    check(bW.state.projectsWakeCalls === wakeCallsD + 1, "B2: 休眠行唤醒直接发 projects.wake");
+    check(bW.state.projectsWakeArgs[bW.state.projectsWakeArgs.length - 1].id === "p-dormant", "B2: 休眠行 wake 带项目 id");
+  }
+  projectsListValue = null;
+}
+
 
 if (failures.length) {
   console.log(JSON.stringify({ ok: false, failures }, null, 2));

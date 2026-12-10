@@ -582,15 +582,36 @@ test('projects.close：画像分区不存在 → not-found；状态里没有 →
   assert.equal(r2.error!.code, 'not-found');
 });
 
-test('projects.wake：未结案 → bad-request；已结案 → 唤醒成功且审计一行', async () => {
-  const { activeId, closedId } = seedProjectsFixture();
-
-  // 未结案唤醒被拒。
+test('projects.wake：active → 幂等 ok/changed:false，不写事件', async () => {
+  const { activeId } = seedProjectsFixture();
+  const seq0 = loadProjectsState(guard, workspace().dataDir).state.seq;
   const w0 = await result({ endpoint: 'projects.wake', id: activeId });
-  assert.equal(w0.ok, false);
-  assert.equal(w0.error!.code, 'bad-request');
+  assert.equal(w0.ok, true, '活跃项目唤醒是幂等 ok，不是 bad-request');
+  const v0 = w0.value as { status: string; changed: boolean };
+  assert.equal(v0.status, 'active');
+  assert.equal(v0.changed, false);
+  assert.equal(loadProjectsState(guard, workspace().dataDir).state.seq, seq0, '活跃项目 wake 不写事件');
+});
 
-  // 唤醒已结案的。
+test('projects.wake：dormant → hand 来源 TOUCH 续期（project_refresh 审计，by=rpc）', async () => {
+  const { dormantId } = seedProjectsFixture();
+  const w = await result({ endpoint: 'projects.wake', id: dormantId });
+  assert.equal(w.ok, true);
+  const v = w.value as { status: string; changed: boolean };
+  assert.equal(v.status, 'active');
+  assert.equal(v.changed, true);
+  const target = findProject(loadProjectsState(guard, workspace().dataDir).state, dormantId)!;
+  assert.equal(typeof target.lastBySource.hand, 'string', 'dormant 续期必须落 hand 来源');
+  assert.equal(target.closedAt, null, '续期不是结案撤销，closedAt 保持 null');
+
+  const audit = fs.readFileSync(path.join(workspace().logsDir, 'heartbeat.jsonl'), 'utf8');
+  assert.match(audit, /project_refresh/);
+  assert.match(audit, /"by":"rpc"/);
+  assert.doesNotMatch(audit, /project_wake/, '休眠续期不得写成撤销结案');
+});
+
+test('projects.wake：已结案 → 撤销结案成功且审计 project_wake 一行', async () => {
+  const { closedId } = seedProjectsFixture();
   const w1 = await result({ endpoint: 'projects.wake', id: closedId });
   assert.equal(w1.ok, true);
   const target = findProject(loadProjectsState(guard, workspace().dataDir).state, closedId)!;
