@@ -161,8 +161,8 @@ test('常量名与值逐字一致（s2 直接消费，不许改名）', () => {
 test('composeProjectContext：空列表 → null；单条输出逐字相等', () => {
   assert.equal(composeProjectContext([]), null);
 
-  const line = composeProjectContext(['琥珀']);
-  assert.equal(line, '近期项目只作弱线索：琥珀。先按画面如实描述，画面不支持时不要硬套。');
+  const line = composeProjectContext(['长夜']);
+  assert.equal(line, '近期项目只作弱线索：长夜。先按画面如实描述，画面不支持时不要硬套。');
   assert.equal(cp(line as string), cp(PROJECT_CONTEXT_INSTRUCTION) + 2 + cp(PROJECT_CONTEXT_TAIL));
 });
 
@@ -332,17 +332,17 @@ test('无活跃项目 → null；全部结案 / 状态为空也 → null', () =>
 
 test('buildProjectContext：读画像与状态，拼出一行', () => {
   writeProfile([
-    entry('p1', { content: '琥珀计划' }),
+    entry('p1', { content: '长夜计划' }),
     entry('p2', { content: '工作台' }),
   ]);
   writeState([project('p1'), project('p2')]);
 
   const line = buildProjectContext(guard, paths, NOW);
-  assert.equal(line, PROJECT_CONTEXT_INSTRUCTION + '琥珀计划、工作台' + PROJECT_CONTEXT_TAIL);
+  assert.equal(line, PROJECT_CONTEXT_INSTRUCTION + '长夜计划、工作台' + PROJECT_CONTEXT_TAIL);
 });
 
 test('fail-open：坏 JSON / ok:false / 不存在路径 / guard 抛错 → null，绝不抛', () => {
-  writeProfile([entry('p1', { content: '琥珀计划' })]);
+  writeProfile([entry('p1', { content: '长夜计划' })]);
 
   // 1) 状态文件坏 JSON → loadProjectsState ok:false → null
   fs.writeFileSync(path.join(paths.dataDir, PROJECTS_STATE_FILE), '{ not json', 'utf8');
@@ -369,7 +369,7 @@ test('fail-open：坏 JSON / ok:false / 不存在路径 / guard 抛错 → null�
 test('ok:false 但 projects 仍解析出活跃条目 → null（整体不可信优先于条目可用）', () => {
   // seq 类型非法 → 状态整体 ok:false，但 projects 数组仍能解析出活跃 p1。
   // 若删掉 buildProjectContext 里的 loaded.ok === false 守卫，这里会拼出一行而不是 null。
-  writeProfile([entry('p1', { content: '琥珀计划' })]);
+  writeProfile([entry('p1', { content: '长夜计划' })]);
   fs.writeFileSync(
     path.join(paths.dataDir, PROJECTS_STATE_FILE),
     JSON.stringify({ version: 1, seq: 'x', projects: [project('p1')] }),
@@ -379,7 +379,7 @@ test('ok:false 但 projects 仍解析出活跃条目 → null（整体不可信�
 });
 
 test('严格只读：连续调用后 dataDir 文件列表 / size / mtime 一字不差', () => {
-  writeProfile([entry('p1', { content: '琥珀计划' }), entry('p2', { content: '工作台' })]);
+  writeProfile([entry('p1', { content: '长夜计划' }), entry('p2', { content: '工作台' })]);
   writeState([project('p1'), project('p2')]);
 
   const before = snapshotTree(paths.dataDir);

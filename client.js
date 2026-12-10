@@ -1379,7 +1379,7 @@ const LOCALE_NS = "heartbeat";
 					return /^\d{4}-\d{2}-\d{2}/.test(s) ? L("projects.until", { date: s.slice(0, 10) }) : "—";
 				};
 				const badgeFor = (status) => {
-					// closed 红：现有徽标类只有绿/蓝/琥珀/灰，沿用 hb-badge 体系 + 内联红，
+					// closed 红：现有徽标类只有绿/蓝/橙黄/灰，沿用 hb-badge 体系 + 内联红，
 					// 不新发明 CSS 变量、不新增类名。
 					if (status === "active") return React.createElement("span", { className: "hb-badge hb-badgeOk" }, t("projects.status.active"));
 					if (status === "dormant") return React.createElement("span", { className: "hb-badge hb-badgeOff" }, t("projects.status.dormant"));

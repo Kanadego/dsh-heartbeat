@@ -176,7 +176,7 @@ test('第三条件对照：同句去掉行为语境词后仍入选（证明前�
 });
 
 test('行为语境词逐词生效（参数化）：每个词出现即整条丢弃', () => {
-  const words = ['干活', '叫我', '闷头', '改代码', '临时文件', '心事匣', 'momo', '私自动手'];
+  const words = ['干活', '叫我', '闷头', '改代码', '临时文件', '心事匣', '私自动手'];
   for (const word of words) {
     const doc = docWith([entry({ content: '反感这个话题，' + word + '的时候别再聊这个玩意' })]);
     assert.deepEqual(selectAvoidPreferences(doc), [], 'word should block: ' + word);
@@ -298,9 +298,9 @@ test("isConventionAvoid 容忍首尾空白：subTopic=' avoid ' 仍入选（G5�
   assert.equal(selectAvoidPreferences(doc).length, 1);
 });
 
-test("行为语境词大小写归一：content 含 'MOMO' 也拦得住（G6）", () => {
-  const doc = docWith([entry({ content: '反感这个话题，MOMO 在场时别再聊这个玩意' })]);
-  assert.deepEqual(selectAvoidPreferences(doc), []);
+test('行为语境词只认词表：无关拉丁词（ACME）不触发行为语境拦截（G6）', () => {
+  const doc = docWith([entry({ content: '反感这个话题，ACME 在场时别再聊这个玩意' })]);
+  assert.equal(selectAvoidPreferences(doc).length, 1);
 });
 
 // ── 8. 短句派生 / 长度 ────────────────────────────────────────────────────

@@ -3875,7 +3875,6 @@ var BEHAVIOR_WORDS = [
   "\u6539\u4EE3\u7801",
   "\u4E34\u65F6\u6587\u4EF6",
   "\u5FC3\u4E8B\u5323",
-  "momo",
   "\u79C1\u81EA\u52A8\u624B"
 ];
 var AVOID_SUBTOPIC = "avoid";
@@ -4063,7 +4062,7 @@ async function expressionPhases(bc) {
   const digest = buildDigest(guard, paths, policy, { windowClass: decision.window.cls });
   const visionAgent = bc.agent;
   const runScreenVision = async () => {
-    const { describeScreenVision } = await import("./vision-HW77JB5Y.js");
+    const { describeScreenVision } = await import("./vision-VY3IH6LP.js");
     const screenVision = await describeScreenVision(guard, paths, {
       moduleUrl: import.meta.url,
       signal: bc.signal,
@@ -5165,4 +5164,4 @@ export {
   runIntervalTick,
   startOrchestrator
 };
-//# sourceMappingURL=chunk-LNXRTEQ7.js.map
+//# sourceMappingURL=chunk-75TWHAMI.js.map

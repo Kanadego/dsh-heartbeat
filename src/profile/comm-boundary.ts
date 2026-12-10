@@ -68,7 +68,6 @@ const BEHAVIOR_WORDS: readonly string[] = [
   '改代码',
   '临时文件',
   '心事匣',
-  'momo',
   '私自动手',
 ];
 
@@ -120,7 +119,7 @@ function truncateLabel(value: string): string {
   return cps.slice(0, COMM_BOUNDARY_MAX_CHARS - 1).join('') + ELLIPSIS;
 }
 
-/** 词表匹配：统一按小写比较（中文无影响，'momo' 这类拉丁词才用得上）。 */
+/** 词表匹配：统一按小写比较（中文无影响，拉丁词才用得上）。 */
 function containsAny(haystack: string, needles: readonly string[]): boolean {
   const low = haystack.toLowerCase();
   return needles.some((needle) => low.includes(needle.toLowerCase()));
