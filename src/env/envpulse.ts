@@ -13,7 +13,7 @@ import { appendAuditLine } from '../core/audit-log.js';
 import { timeContext } from './timeflow.js';
 import { classifyProcess, type BusyRules } from '../gate/busy-rules.js';
 import type { PathGuard } from '../core/path-guard.js';
-import type { WorkspacePaths } from '../core/paths.js';
+import { ensureTmpDir, type WorkspacePaths } from '../core/paths.js';
 
 export const IDLE_AWAY_SECONDS = 1200; // >= 20 min: away or watching (screen fallback distinguishes)
 export const IDLE_FLOOR_SECONDS = 30;  // < 30s: typing; busy/idle decided by window class
@@ -46,6 +46,9 @@ export interface EnvSnapshot {
 }
 
 async function probeIdle(guard: PathGuard, paths: WorkspacePaths, signal?: AbortSignal): Promise<number> {
+  // v2.5 (F1 sibling): idle.ps1 writes into data/tmp; after a burn the dir is
+  // gone — re-create it before -out so the probe keeps reporting.
+  ensureTmpDir();
   const tmp = path.join(paths.tmpDir, `idle-${Date.now()}.txt`);
   try {
     const out = guard.assert(tmp);

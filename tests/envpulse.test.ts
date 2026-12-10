@@ -3,7 +3,17 @@ import { test, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { writePulseStream, presenceOf, IDLE_AWAY_SECONDS, IDLE_FLOOR_SECONDS, type EnvSnapshot } from '../src/env/envpulse.js';
+import {
+  writePulseStream,
+  presenceOf,
+  probeIdleSeconds,
+  IDLE_AWAY_SECONDS,
+  IDLE_FLOOR_SECONDS,
+  type EnvSnapshot,
+} from '../src/env/envpulse.js';
+import { initWorkspace, resetWorkspaceForTest, workspace } from '../src/core/paths.js';
+import { createPathGuard } from '../src/core/path-guard.js';
+import { executeBurn } from '../src/vault/burn-list.js';
 import { readAuditLines, pruneAuditFile } from '../src/core/audit-log.js';
 import { FALLBACK_RULES, loadBusyRules, type BusyRules } from '../src/gate/busy-rules.js';
 
@@ -73,6 +83,28 @@ test('stream lines are prunable by envPulseHours through the shared audit path',
   assert.equal(lines[0]!.idleSeconds, 2);
 });
 
+// ── v2.5 F1 sibling: a burned data/tmp must not ENOENT the probes ────────
+
+test('v2.5 F1 sibling: the idle probe re-creates data/tmp after a burn', async () => {
+  const sb = sandboxDir('hb-envpulse-burn-');
+  process.env.HEARTBEAT_DATA_DIR = path.join(sb, 'data');
+  resetWorkspaceForTest();
+  initWorkspace();
+  const g = createPathGuard(workspace().dataDir);
+  try {
+    const wp = workspace();
+    executeBurn(g, wp, { all: true });
+    assert.equal(fs.existsSync(wp.tmpDir), false, 'the burn removed data/tmp');
+    const idle = await probeIdleSeconds(g, wp);
+    assert.equal(typeof idle, 'number');
+    assert.equal(fs.existsSync(wp.tmpDir), true, 'the idle probe re-created data/tmp');
+  } finally {
+    delete process.env.HEARTBEAT_DATA_DIR;
+    resetWorkspaceForTest();
+    fs.rmSync(sb, { recursive: true, force: true });
+  }
+});
+
 // ── H-68: the thresholds live in busy-rules.json ─────────────────────────
 
 test('H-68: presenceOf reads the configured thresholds, not the constants', () => {
@@ -104,4 +136,34 @@ test('H-68: loadBusyRules backfills a partial rules block from the factory defau
   assert.equal(partial.rules.idle_away_seconds, 99);
   assert.equal(partial.rules.idle_floor_seconds, FALLBACK_RULES.rules.idle_floor_seconds);
   assert.equal(partial.rules.focus_stable_seconds, FALLBACK_RULES.rules.focus_stable_seconds);
+});
+
+// ── v2.5 error boundary (gpt-6.2-sol): a failing mkdir must not escape ───
+// ensureTmpDir() is best effort. Before this fix its call sat outside every
+// entry's try block, so EACCES/EPERM/disk-full turned a graceful probe into a
+// rejected promise. The stub below is the smallest reproduction: the window is
+// gone (post-burn) AND cannot be re-created.
+
+test('v2.5 error boundary: the idle probe returns -1 when data/tmp cannot be created', async (t) => {
+  const sb = sandboxDir('hb-envpulse-mkdirfail-');
+  process.env.HEARTBEAT_DATA_DIR = path.join(sb, 'data');
+  resetWorkspaceForTest();
+  initWorkspace();
+  const g = createPathGuard(workspace().dataDir);
+  const wp = workspace();
+  executeBurn(g, wp, { all: true });
+  assert.equal(fs.existsSync(wp.tmpDir), false, 'the burn removed data/tmp');
+  const mkdir = t.mock.method(fs, 'mkdirSync', () => {
+    throw Object.assign(new Error(`EPERM: operation not permitted, mkdir '${wp.tmpDir}'`), { code: 'EPERM' });
+  });
+  try {
+    const idle = await probeIdleSeconds(g, wp);
+    assert.equal(idle, -1, 'a probe that cannot create the window degrades to -1 (no rejection)');
+    assert.equal(fs.existsSync(wp.tmpDir), false, 'the swallowed mkdir did not pretend to succeed');
+  } finally {
+    mkdir.mock.restore();
+    delete process.env.HEARTBEAT_DATA_DIR;
+    resetWorkspaceForTest();
+    fs.rmSync(sb, { recursive: true, force: true });
+  }
 });
