@@ -27,6 +27,7 @@ import {
   writeText,
   readText,
 } from '../src/vault/vault.js';
+import { executeBurn } from '../src/vault/burn-list.js';
 
 let sandbox = '';
 
@@ -293,4 +294,109 @@ test('off Windows a legacy payload reports "Windows-only" instead of spawning Po
     setVaultPlatformForTest(null);
     resetVaultKeyCacheForTest();
   }
+});
+
+// F1 (v2.5.0): executeBurn() removes the whole data/tmp tree, and the process
+// that does the burning keeps running. Only initWorkspace() (a fresh process)
+// rebuilds it, so every site that stages a tmpPlainName/tmpEncName must
+// recreate the directory itself — otherwise the next vault write dies with
+// ENOENT: no such file or directory, open '...\data\tmp\.<name>.<uuid>.plain'.
+// Five staging sites cover it: master-key creation, readContainer's v1 branch,
+// writeContainer, writeText and decryptFile — see ensureTmpDir in vault.ts.
+
+test('a burn before any vault write still lets the same process create the master key', () => {
+  const guard = createPathGuard(workspace().dataDir);
+  executeBurn(guard, workspace(), { all: true });
+  assert.equal(fs.existsSync(workspace().tmpDir), false, 'burn must remove data/tmp');
+  // No key is cached yet: this writes a DPAPI scratch window under data/tmp.
+  const key = masterKey(guard);
+  assert.equal(key.length, 32);
+  assert.equal(fs.existsSync(workspace().tmpDir), true, 'master-key creation must recreate data/tmp');
+});
+
+test('writeContainer recreates data/tmp after a burn in the same process', () => {
+  const guard = createPathGuard(workspace().dataDir);
+  const warm = path.join(workspace().dataDir, 'warm.json');
+  saveJson(guard, warm, { warm: 1 }); // cache the key, exactly like a real process
+  executeBurn(guard, workspace(), { all: true });
+  assert.equal(fs.existsSync(workspace().tmpDir), false, 'burn must remove data/tmp');
+
+  const file = path.join(workspace().dataDir, 'state.json');
+  saveJson(guard, file, { after: 'burn' });
+  assert.deepEqual(loadJson(guard, file), { after: 'burn' });
+  assert.equal(containerKind(file), 'v2');
+});
+
+test('writeText recreates data/tmp after a burn in the same process', () => {
+  const guard = createPathGuard(workspace().dataDir);
+  saveJson(guard, path.join(workspace().dataDir, 'warm.json'), { warm: 1 });
+  executeBurn(guard, workspace(), { all: true });
+  assert.equal(fs.existsSync(workspace().tmpDir), false, 'burn must remove data/tmp');
+
+  const file = path.join(workspace().dataDir, 'ledger.md');
+  writeText(guard, file, '# 账本（焚毁后）\n');
+  assert.equal(readText(guard, file), '# 账本（焚毁后）\n');
+  assert.equal(isEncrypted(file), false);
+});
+
+test('the tmp-dir helper creates data/tmp through the injected fs implementation', () => {
+  const guard = createPathGuard(workspace().dataDir);
+  saveJson(guard, path.join(workspace().dataDir, 'warm.json'), { warm: 1 });
+  const tmp = workspace().tmpDir;
+  const calls: string[] = [];
+  const spy = new Proxy(fs, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        calls.push(`${String(prop)}:${String(args[0])}`);
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  }) as typeof fs;
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+  const json = path.join(workspace().dataDir, 'spy.json');
+  saveJson(guard, json, { spy: true }, spy);
+  const dirAt = calls.findIndex((c) => c === `mkdirSync:${tmp}`);
+  const openAt = calls.findIndex((c) => c.startsWith('openSync:') && c.includes(tmp + path.sep + '.'));
+  assert.ok(dirAt >= 0, 'writeContainer must mkdir data/tmp through the injected fs');
+  assert.ok(openAt > dirAt, 'the tmp dir must be created before the scratch container is opened');
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+  const text = path.join(workspace().dataDir, 'spy.md');
+  const before = calls.length;
+  writeText(guard, text, 'spy\n', spy);
+  const textCalls = calls.slice(before);
+  const textDirAt = textCalls.findIndex((c) => c === `mkdirSync:${tmp}`);
+  const textOpenAt = textCalls.findIndex((c) => c.startsWith('openSync:') && c.includes(tmp + path.sep + '.'));
+  assert.ok(textDirAt >= 0, 'writeText must mkdir data/tmp through the injected fs');
+  assert.ok(textOpenAt > textDirAt, 'the tmp dir must be created before the scratch window is opened');
+});
+
+test('decryptFile recreates data/tmp after a burn in the same process', () => {
+  const guard = createPathGuard(workspace().dataDir);
+  const src = path.join(workspace().dataDir, 'shot.bin');
+  const enc = path.join(workspace().dataDir, 'shot.bin.enc');
+  const bytes = Buffer.from([7, 8, 9, 250]);
+  fs.writeFileSync(src, bytes);
+  encryptFile(guard, src, enc); // warm the key, like a running process
+  executeBurn(guard, workspace(), { all: true });
+  assert.equal(fs.existsSync(workspace().tmpDir), false, 'burn must remove data/tmp');
+
+  const out = path.join(workspace().dataDir, 'shot.out');
+  decryptFile(guard, enc, out); // plaintext window under data/tmp, then rename
+  assert.deepEqual(fs.readFileSync(out), bytes);
+});
+
+test('a legacy (KHBV1) container still decrypts after a burn in the same process', () => {
+  const guard = createPathGuard(workspace().dataDir);
+  saveJson(guard, path.join(workspace().dataDir, 'warm.json'), { warm: 1 }); // cache the key
+  const legacy = path.join(workspace().dataDir, 'old.json');
+  writeLegacyContainer(legacy, '{"legacy":true}');
+  executeBurn(guard, workspace(), { all: true });
+  assert.equal(fs.existsSync(workspace().tmpDir), false, 'burn must remove data/tmp');
+
+  // readContainer's v1 branch decodes through a data/tmp plaintext window.
+  assert.deepEqual(loadJson(guard, legacy), { legacy: true });
 });
