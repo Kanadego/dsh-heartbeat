@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runPowerShellFile } from '../core/ps.js';
 import type { PathGuard } from '../core/path-guard.js';
-import type { WorkspacePaths } from '../core/paths.js';
+import { ensureTmpDir, type WorkspacePaths } from '../core/paths.js';
 import { encryptFile, decryptFile } from '../vault/vault.js';
 import { burnFileSync } from '../core/atomic-fs.js';
 
@@ -107,6 +107,10 @@ export async function collectScreen(
 ): Promise<ScreenPulseSummary> {
   // The collector writes fixed names into outdir (data/tmp); single-flight in
   // the orchestrator prevents concurrent beats from stomping these files.
+  // v2.5 (F1 sibling): a burn of data/tmp leaves the process running, so the
+  // collector's first write would ENOENT — re-create the window once per
+  // attempt (the -outdir handed to PowerShell needs it too).
+  ensureTmpDir();
   const rawJson = path.join(paths.tmpDir, 'screen.raw.json');
   const rawJpg = path.join(paths.tmpDir, 'screen.raw.jpg');
   let encJson = '';

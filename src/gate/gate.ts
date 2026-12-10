@@ -10,7 +10,7 @@ import path from 'node:path';
 import { runPowerShellFile } from '../core/ps.js';
 import fs from 'node:fs';
 import type { PathGuard } from '../core/path-guard.js';
-import type { WorkspacePaths } from '../core/paths.js';
+import { ensureTmpDir, type WorkspacePaths } from '../core/paths.js';
 import { inHhMmWindow, minutesOfDay } from '../core/time-window.js';
 import { loadJson, saveJson } from '../vault/vault.js';
 import type { Policy } from '../config/schema.js';
@@ -104,6 +104,9 @@ export function evaluateGate(input: GateInputs): GateDecision {
 // ── probing (IO layer) ──────────────────────────────────────────────────
 
 async function probeFrontWindowLive(guard: PathGuard, paths: WorkspacePaths, signal?: AbortSignal): Promise<WindowInfo | null> {
+  // v2.5 (F1 sibling): frontwin.ps1 writes into data/tmp; after a burn the dir
+  // is gone and the probe would silently degrade — re-create it before -out.
+  ensureTmpDir();
   const tmp = path.join(paths.tmpDir, `frontwin.${Date.now()}.json`);
   try {
     const out = guard.assert(tmp);

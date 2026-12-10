@@ -8,6 +8,7 @@ import { createPathGuard } from '../src/core/path-guard.js';
 import { loadPolicy } from '../src/config/load.js';
 import type { Policy } from '../src/config/schema.js';
 import { loadBusyRules, classifyProcess, classifyWindow } from '../src/gate/busy-rules.js';
+import { executeBurn } from '../src/vault/burn-list.js';
 import {
   evaluateGate,
   inQuietHours,
@@ -16,6 +17,7 @@ import {
   canSendLive,
   confirmSend,
   gateStatus,
+  runGate,
 } from '../src/gate/gate.js';
 
 // Quiet hours are wall-clock windows resolved in the *process* time zone, and the
@@ -192,6 +194,15 @@ test('busy-rules classification from the factory table', () => {
   assert.equal(video.cls, 'idle');
 });
 
+test('v2.5 F1 sibling: a burn of data/tmp does not break the next live window probe', async () => {
+  const paths = workspace();
+  executeBurn(guard, paths, { all: true });
+  assert.equal(fs.existsSync(paths.tmpDir), false, 'the burn removed data/tmp');
+  const d = await runGate(guard, policy, paths, NOON);
+  assert.equal(typeof d.verdict, 'string');
+  assert.equal(fs.existsSync(paths.tmpDir), true, 'the gate probe re-created data/tmp');
+});
+
 test('presenceOf tiers (v0.9 rules)', async () => {
   const { presenceOf } = await import('../src/env/envpulse.js');
   assert.equal(presenceOf(-1, 'busy'), 'unknown');
@@ -199,4 +210,27 @@ test('presenceOf tiers (v0.9 rules)', async () => {
   assert.equal(presenceOf(60, 'busy'), 'present');
   assert.equal(presenceOf(5, 'busy'), 'active');
   assert.equal(presenceOf(5, 'idle'), 'present');
+});
+
+// ── v2.5 error boundary (gpt-6.2-sol): a failing mkdir must not escape ───
+// The live window probe sits behind ensureTmpDir(); when the window cannot be
+// created the probe has to answer "no live window" and let the existing
+// snapshot fallback decide, not reject out of runGate.
+
+test('v2.5 error boundary: a failing mkdir degrades the live window probe instead of throwing', async (t) => {
+  const paths = workspace();
+  executeBurn(guard, paths, { all: true });
+  assert.equal(fs.existsSync(paths.tmpDir), false, 'the burn removed data/tmp');
+  const mkdir = t.mock.method(fs, 'mkdirSync', () => {
+    throw Object.assign(new Error(`EACCES: permission denied, mkdir '${paths.tmpDir}'`), { code: 'EACCES' });
+  });
+  try {
+    const d = await runGate(guard, policy, paths, NOON);
+    assert.equal(typeof d.verdict, 'string', 'runGate resolves; the mkdir failure never escapes the probe');
+    const win = d as { window?: { source?: string } };
+    assert.notEqual(win.window?.source, 'live', 'the failed live probe must not report a live window');
+    assert.equal(win.window?.source, 'none', 'it fell through the snapshot fallback and found no snapshot');
+  } finally {
+    mkdir.mock.restore();
+  }
 });

@@ -12,8 +12,10 @@ import path from 'node:path';
 import { initWorkspace, resetWorkspaceForTest, workspace } from '../src/core/paths.js';
 import { createPathGuard } from '../src/core/path-guard.js';
 import { encryptFile, resetVaultKeyCacheForTest, saveJson } from '../src/vault/vault.js';
+import { executeBurn } from '../src/vault/burn-list.js';
 import {
   burnUnlocked,
+  collectScreen,
   dropStaleShot,
   readScreenStamp,
   screenJpgPath,
@@ -98,6 +100,84 @@ test('HB-15: a stamp without a snapshot is refused', () => {
   fs.rmSync(screenJsonPath(paths), { force: true });
   assert.equal(shotIsCurrent(guard, paths), false);
   assert.equal(unlockShot(guard, paths), null);
+});
+
+test('v2.5 F1 sibling: a burn of data/tmp does not ENOENT the next collector attempt', async () => {
+  const paths = workspace();
+  executeBurn(guard, paths, { all: true });
+  assert.equal(fs.existsSync(paths.tmpDir), false, 'the burn removed data/tmp');
+  // An aborted beat still walks the collector's entry: the window must be
+  // re-created before any write, and the aborted path returns cleanly.
+  const ac = new AbortController();
+  ac.abort();
+  const sum = await collectScreen(guard, paths, Date.now(), 20, ac.signal);
+  assert.equal(sum.ok, false);
+  assert.equal(sum.error, 'aborted');
+  assert.equal(fs.existsSync(paths.tmpDir), true, 'the collector re-created data/tmp');
+});
+
+/** Strip line/block comments so a "is the call wired?" source probe only sees
+ *  real code — `// ensureTmpDir();` must never satisfy it (same matcher idea as
+ *  vision.test.ts's M5 fix). */
+function stripTsComments(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\w])\/\/[^\n]*/g, '$1');
+}
+
+/** Index of the first UNCOMMENTED `ensureTmpDir()` statement, or -1. */
+function liveEnsureTmpDirIndex(body: string): number {
+  return stripTsComments(body).search(/^\s*ensureTmpDir\(\);/m);
+}
+
+test('v2.5 F1 sibling: collectScreen wires ensureTmpDir before its first data/tmp use', () => {
+  // Review r1 (M5 sibling): a bare indexOf matched the *text*, so commenting
+  // the call out (`// ensureTmpDir();`) kept this green — a judgement that
+  // survives a disabled implementation is not a judgement. Comments are
+  // stripped before matching now, with an in-test mutation proving it.
+  const src = fs.readFileSync(new URL('../src/screen/screenpulse.ts', import.meta.url), 'utf8');
+  const start = src.indexOf('export async function collectScreen(');
+  assert.ok(start >= 0, 'collectScreen exists in screenpulse.ts');
+  const body = src.slice(start);
+  const call = liveEnsureTmpDirIndex(body);
+  assert.ok(call >= 0, 'collectScreen calls ensureTmpDir for real (an uncommented statement, not just text in a comment)');
+  const write = stripTsComments(body).indexOf('path.join(paths.tmpDir');
+  assert.ok(write >= 0, 'collectScreen still joins a path under data/tmp');
+  assert.ok(call < write, `ensureTmpDir must precede the first path.join(paths.tmpDir (call@${call}, write@${write})`);
+
+  // Self-check (the mutation that fooled the old bare-indexOf guard): comment
+  // the real call out and this matcher must go red; a text search stays green.
+  const demoted = body.replace(/^(\s*)ensureTmpDir\(\);$/m, '$1// ensureTmpDir();');
+  assert.notEqual(demoted, body, 'the call line was found, so the demotion is a real mutation');
+  assert.ok(demoted.includes('ensureTmpDir()'), 'the demoted text still contains the literal call (this is what fooled the old check)');
+  assert.equal(liveEnsureTmpDirIndex(demoted), -1, 'a commented-out ensureTmpDir() must NOT satisfy the wiring check');
+});
+
+// ── v2.5 error boundary (gpt-6.2-sol): a failing mkdir must not escape ───
+// The collector's ensureTmpDir() sits before its try/catch; before this fix a
+// denied mkdir rejected out of collectScreen instead of its documented
+// {ok:false, error} degradation.
+
+test('v2.5 error boundary: collectScreen degrades to ok:false when data/tmp cannot be created', async (t) => {
+  const paths = workspace();
+  executeBurn(guard, paths, { all: true });
+  assert.equal(fs.existsSync(paths.tmpDir), false, 'the burn removed data/tmp');
+  const mkdir = t.mock.method(fs, 'mkdirSync', () => {
+    throw Object.assign(new Error(`EPERM: operation not permitted, mkdir '${paths.tmpDir}'`), { code: 'EPERM' });
+  });
+  try {
+    // An aborted beat still walks the collector's entry (no real PowerShell
+    // spawn); what is under test is that the mkdir failure cannot reject.
+    const ac = new AbortController();
+    ac.abort();
+    const sum = await collectScreen(guard, paths, Date.now(), 20, ac.signal);
+    assert.equal(sum.ok, false, 'the collector degrades to ok:false instead of rejecting');
+    assert.equal(typeof sum.error, 'string');
+    assert.ok((sum.error ?? '').length > 0, 'the degraded summary carries an error');
+    assert.equal(fs.existsSync(paths.tmpDir), false, 'the swallowed mkdir did not pretend to succeed');
+  } finally {
+    mkdir.mock.restore();
+  }
 });
 
 test('HB-15 (B): dropStaleShot burns the image and its stamp', () => {

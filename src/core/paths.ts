@@ -139,6 +139,36 @@ export function workspace(): WorkspacePaths {
   return resolved;
 }
 
+/**
+ * Re-create `data/tmp` before a write that assumes the window exists.
+ *
+ * initWorkspace() creates the tree once, but `executeBurn(…, { all: true })`
+ * removes data/tmp while the process keeps beating — the next screen / vision /
+ * gate / env probe would hit ENOENT on its very first write. Recursive mkdir is
+ * a no-op when the directory is already there, so each entry may call this once
+ * per attempt (not per path.join).
+ *
+ * v2.5 error boundary (gpt-6.2-sol review): BEST EFFORT, never throws. The four
+ * entries call this OUTSIDE their own try blocks (vision sits before the try
+ * that promises "never throws"; screen/env/gate before the try that degrades to
+ * ok:false / -1 / snapshot). A raw mkdirSync failure (EACCES, EPERM, full disk,
+ * read-only media) would therefore escape an entry that is contractually
+ * graceful — so the failure is swallowed here and left to the write that
+ * actually needed the window: that write fails with the original errno and each
+ * entry's existing catch/fallback handles it exactly as before this fix. No
+ * logging: the path-guarded write path already reports the error once, and a
+ * second line per beat would only add noise.
+ */
+export function ensureTmpDir(): void {
+  const dir = workspace().tmpDir;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // Intentionally ignored — see above: the caller's own write path reports
+    // the real errno and its existing handling stays in charge.
+  }
+}
+
 /** Test-only: forget the resolved singleton so a later init re-resolves. */
 export function resetWorkspaceForTest(): void {
   resolved = null;

@@ -31,7 +31,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { PathGuard } from '../core/path-guard.js';
-import type { WorkspacePaths } from '../core/paths.js';
+import { ensureTmpDir, type WorkspacePaths } from '../core/paths.js';
 import { unlockShot, burnUnlocked } from './screenpulse.js';
 // Batch 7 (v2.5): the ACTIVE-PROJECT weak-context line. Pure derivation, no
 // writes and no model call of its own — it only decides one extra line of
@@ -304,6 +304,9 @@ export async function describeScreenShot(
     return { ok: false, summary: null, error: text };
   };
   if (!mainJs) return modlensFailure('modlens not installed');
+  // v2.5 (F1 sibling): the burn removes data/tmp; -o <outJson> AND the unlocked
+  // shot below both land there, so re-create it once per attempt before either.
+  ensureTmpDir();
   const outJson = path.join(paths.tmpDir, `screen.vision.${Date.now()}.json`);
   const spawnCli = opts.spawnCli ?? defaultSpawn;
   const timeoutMs = opts.timeoutMs ?? VISION_TIMEOUT_MS;
