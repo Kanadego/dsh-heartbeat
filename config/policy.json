@@ -64,6 +64,9 @@
     "maxChars": 80,
     "perBeat": 10
   },
+  "bindings": {
+    "autoObserve": false
+  },
   "weekly": {
     "enabled": true,
     "keepReports": 3

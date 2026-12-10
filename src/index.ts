@@ -16,6 +16,8 @@ import { loadUiConfig, saveUiConfig, type UiConfig } from './config/ui-config.js
 import { resolveQuietHours } from './config/quiet-hours.js';
 import { deepMerge } from './config/schema.js';
 import { setRuntime, getRuntime, getCurrentDeliveryId } from './core/runtime.js';
+import { registerAutoBinding } from './core/auto-bind.js';
+import { releaseFocusBindings } from './core/bindings.js';
 import { startOrchestrator, applyHeartbeatInterval, homeSessionId, detachEngineRoomPersonTools, type OrchestratorDeps } from './core/orchestrator.js';
 import type { HostSession } from './core/orchestrator.js';
 import { checkDeliverySession, type DeliverySessionVerdict } from './core/session-gate.js';
@@ -586,8 +588,11 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
     projectsTtlDays: resolveProjectsTtlDays(guard, paths.dataDir),
     quietStart: getRuntime().policy.gate.quietHours.start,
     quietEnd: getRuntime().policy.gate.quietHours.end,
+    // v2.5: focus-following observation lives in the user policy layer, so the
+    // card reads it off the live policy rather than ui.json.
+    autoObserve: getRuntime().policy.bindings?.autoObserve === true,
   });
-  const uiSet = (patch: UiConfig & { psyEnabled?: boolean; quietStart?: string; quietEnd?: string; projectsTtlDays?: number }): void => {
+  const uiSet = (patch: UiConfig & { psyEnabled?: boolean; quietStart?: string; quietEnd?: string; projectsTtlDays?: number ; autoObserve?: boolean}): void => {
     // 项目活跃 TTL（批次5，DESIGN §9-B3）：与 psyEnabled 同理走 policy 用户层。
     // 非整数或不在 [1,60] 直接 throw —— rpc 'config.set' 的 catch 会转成
     // bad-request。TTL 每次计算现读，落盘即生效，无需内存 ref。
@@ -601,6 +606,30 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
     if (typeof patch.psyEnabled === 'boolean') {
       updateUserPolicy(guard, paths.settingsDir, { profile: { psyEnabled: patch.psyEnabled } });
       getRuntime().policy.profile.psyEnabled = patch.psyEnabled;
+    }
+    // 自动跟随观察（v2.5）：policy 用户层字段，与 psyEnabled 同理不写 ui.json。
+    // 自动绑定钩子每次 pre-step 重读 policy，所以改内存对象即下一次用户轮生效。
+    if (typeof patch.autoObserve === 'boolean') {
+      updateUserPolicy(guard, paths.settingsDir, { bindings: { autoObserve: patch.autoObserve } });
+      const live = getRuntime().policy;
+      live.bindings = { ...(live.bindings ?? {}), autoObserve: patch.autoObserve };
+      // Turning the switch OFF must also drop the row the mechanism added:
+      // leaving it behind keeps observing the last session behind a switch the
+      // user just turned off (and the row looks manual, so nothing explains it).
+      if (!patch.autoObserve) {
+        try {
+          const released = releaseFocusBindings(guard, paths.settingsDir);
+          if (released.length) {
+            appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), {
+              event: 'binding_auto_release',
+              reason: 'switch-off',
+              released: released.slice(0, 5),
+            });
+          }
+        } catch (e) {
+          ctx.logger.warn('heartbeat: auto release skipped (%s)', String(e).slice(0, 120));
+        }
+      }
     }
     // 静默时段（v2.2）：policy 用户层字段，与 psyEnabled 同理不写 ui.json。
     // runtime policy 是活引用（evaluateGate 每跳读它），改内存对象即下一跳生效。
@@ -834,6 +863,20 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
     });
     return undefined;
   }, 'heartbeat: time injection');
+
+  // ── v2.5 auto-focus binding: observe the session being talked in ────────
+  // Off unless `policy.bindings.autoObserve` is on. The hook only reports the
+  // focus (first real user turn of a session); bindings.ts owns what "exactly
+  // one auto binding" means, including releasing the previous one.
+  ctx.effect(() => {
+    registerAutoBinding(ctx, {
+      guard,
+      paths,
+      enabled: () => getRuntime().policy.bindings?.autoObserve === true,
+      logger: ctx.logger,
+    });
+    return undefined;
+  }, 'heartbeat: auto binding');
 
   // Host effect contract: fn runs immediately, returns the disposer.
   ctx.effect(() => {

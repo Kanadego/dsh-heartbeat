@@ -67,6 +67,7 @@
 - 插件声明 7 个模型工具：日常会话 5 个（`ledger`、`corrections`、`seed_report`、`notepad`、`excerpt`），引擎室 2 个（`person_write`、`person_read`）；实际注册受开关、宿主能力和会话作用域影响。
 - 引擎室基础白名单：`web_search` + 实际存在的 `compress` / `decompress` / `acp_status` + `extraTools`；person 工具靠作用域注册豁免白名单。
 - RPC：`POST /api/heartbeat`，33 个端点；宿主闸门缺失时只开 `status`、`config.get`、`sessions.list`、`bindings.get`、`weekly.list`。
+- 会话绑定：`bindings.json` 的 `observe` / `deliver` 两个 flag 独立；`bindings.autoObserve` 打开后，用户真实发言的会话自动加入观察（只观察不投递），全表最多一条 `auto: true` 行，焦点移动释放上一条；手动解绑写 `autoExcluded` 挡住回加；开关关闭释放自动行，`deliver: true` 的行只摘观察。
 - CLI：18 个一级子命令；入口 `node dist/cli/index.js <command>`。
 - 画像唯一权威：`profile_journal.jsonl`；`profile.json` 是可重建投影；运行时画像裁决与 aging 写入必须经过 `commitOps`，`rebuild` / `restore` 是受控投影重写例外。
 - 加密：KHBV2 = AES-256-GCM；Windows 主密钥由 DPAPI 保护，Linux/macOS 为 `0600` 文件；KHBV1 只属于 Windows。
@@ -131,7 +132,7 @@ rpc.ts[IN7L]: F:暴露面板 JSON-RPC 端点 | R:code:src/index.ts,code:src/core
 orchestrator.ts[AW9M]: F:编排心跳单跳与引擎室生命周期 | R:code:src/core/material.ts,code:src/gate/gate.ts,code:src/core/session-gate.ts,code:src/profile/consolidate.ts | A:beat,startOrchestrator,attachPersonTools | S:focus 在单飞锁前短路；token-saver 在维护前短路；旋转拍不表达；confirmSend 必须在投递成功后调用
 material.ts[AD7L]: F:组装素材包并裁决表达事实 | R:code:src/seeds/report.ts,code:src/seeds/pool.ts,code:src/core/orchestrator.ts | A:assembleCandidates,buildMaterialPrompt,deliveryVerdict | S:只有 completed 回合可判事实沉默；报账口径不得覆盖正文事实；B 站素材单包软上限为 2
 session-gate.ts[AS8M]: F:统一会话健康与绑定闸门 | R:code:src/core/archived-sessions.ts,code:src/core/bindings.ts,code:src/core/orchestrator.ts | A:checkSessionGate,gateBoundSession,checkDeliverySession | S:archived/subagent 首次摘绑；broken/unreachable 满 3 拍；缓存命中不得重复审计
-bindings.ts[CS7T]: F:管理会话观察与投递绑定 | R:code:src/core/session-gate.ts,code:src/rpc.ts,code:src/cli/index.ts | A:loadBindings,addBinding,removeBinding | S:RPC 拒绝绑定 home；CLI 当前未拦但投递阶段会过滤；两个 flag 可独立；removeBinding 只改绑定表，RPC/CLI 解绑 home 时另调 resetHomeSession
+bindings.ts[CS7T]: F:管理会话观察与投递绑定 | R:code:src/core/session-gate.ts,code:src/rpc.ts,code:src/cli/index.ts | A:loadBindings,addBinding,removeBinding | S:RPC 拒绝绑定 home；CLI 当前未拦但投递阶段会过滤；两个 flag 可独立；removeBinding 只改绑定表，RPC/CLI 解绑 home 时另调 resetHomeSession；autoObserve 视图最多一条 auto 行，手动解绑写 autoExcluded，关开关释放自动行
 paths.ts[CR7S]: F:解析数据目录与包资源路径 | R:code:src/core/data-relocate.ts,code:src/core/path-guard.ts | A:initWorkspace,defaultDataDir,dshHomeDir | S:显式 dataDir 永不自动搬迁；默认数据以包外为优先，搬迁失败时临时回退包内；DSH_HOME 是宿主根的唯一来源
 path-guard.ts[CS8T]: F:限制运行时写入 dataDir | R:code:src/core/paths.ts,code:src/core/atomic-fs.ts | A:createPathGuard,assert | S:所有 dataDir 读写必须过守卫；必须阻止 .. 与 symlink 越界
 atomic-fs.ts[CR7S]: F:提供原子写与安全删除基础 | R:code:src/core/path-guard.ts,code:src/core/file-lock.ts | A:atomicWriteFileSync,shredFileSync | S:临时文件必须与目标同目录；先 flush 再 rename；失败必须保留原件

@@ -154,6 +154,10 @@ const LOCALE_NS = "heartbeat";
 				"scene.away": "你不在，自己待着",
 				"sessions.homeName": "心跳正身（引擎室）",
 				"sessions.hint": "绑定 = 表达投递 + 对话观察（D13），两个开关可以同时开，也可以在下面逐个切换。心跳正身的思考轮次固定在其自身会话，不受绑定影响。",
+				"sessions.autoObserve": "自动跟随当前会话",
+				"sessions.autoObserveHint": "开启后你在哪个会话说话，它就自动成为观察目标；切走后上一条自动解除。只开观察、不碰投递，也不动你手动绑定的会话。",
+				"sessions.autoObserveTitleOn": "点击关闭自动跟随",
+				"sessions.autoObserveTitleOff": "点击开启自动跟随",
 				"sessions.boundRow": "🔗 {name}（{modes}）",
 				"sessions.deliverTitleOn": "点击关闭投递",
 				"sessions.deliverTitleOff": "点击开启投递",
@@ -416,6 +420,10 @@ const LOCALE_NS = "heartbeat";
 				"scene.away": "You are away, so I am on my own",
 				"sessions.homeName": "Heartbeat itself (engine room)",
 				"sessions.hint": "Binding = expression delivery + conversation observation (D13). Both switches can be on at once, or toggled individually below. The heartbeat itself always thinks in its own session, regardless of bindings.",
+				"sessions.autoObserve": "Follow the active session",
+				"sessions.autoObserveHint": "When on, whichever session you speak in becomes the observation target; the previous automatic one is released as you move on. It only turns on observation — delivery and your manual bindings stay untouched.",
+				"sessions.autoObserveTitleOn": "Click to stop following the active session",
+				"sessions.autoObserveTitleOff": "Click to follow the active session",
 				"sessions.boundRow": "🔗 {name} ({modes})",
 				"sessions.deliverTitleOn": "Click to turn delivery off",
 				"sessions.deliverTitleOff": "Click to turn delivery on",
@@ -828,8 +836,8 @@ const LOCALE_NS = "heartbeat";
 				const [showUnbound, setShowUnbound] = React.useState(false);
 				const [query, setQuery] = React.useState("");
 				const reload = React.useCallback(() => {
-					Promise.all([rpc("sessions.list"), rpc("bindings.get")]).then(
-						([sessions, bindings]) => setData({ sessions: sessions.sessions, bindings: bindings.bindings }),
+					Promise.all([rpc("sessions.list"), rpc("bindings.get"), rpc("config.get")]).then(
+						([sessions, bindings, cfg]) => setData({ sessions: sessions.sessions, bindings: bindings.bindings, autoObserve: !!(cfg && cfg.autoObserve) }),
 						(e) => setError(String(e).slice(0, 100)),
 					);
 				}, []);
@@ -859,6 +867,17 @@ const LOCALE_NS = "heartbeat";
 					null,
 					React.createElement("div", { style: blockHead }, t("section.sessions")),
 					React.createElement("div", { style: hintStyle }, t("sessions.hint")),
+					// v2.5 自动跟随：开关存 policy 用户层（config.set 的 autoObserve 键），
+					// 不放会话行里——它不是某个会话的 flag，而是"当前焦点"这一机制的开关。
+					React.createElement("div", { style: rowList },
+						React.createElement("span", { style: { flex: 1, fontSize: 12 } }, t("sessions.autoObserve")),
+						React.createElement("button", {
+							style: flagStyle(data.autoObserve),
+							title: data.autoObserve ? t("sessions.autoObserveTitleOn") : t("sessions.autoObserveTitleOff"),
+							onClick: () => rpc("config.set", { autoObserve: !data.autoObserve }).then(reload, (e) => setError(String(e).slice(0, 100))),
+						}, (data.autoObserve ? "☑ " : "☐ ") + t(data.autoObserve ? "common.on" : "common.off")),
+					),
+					React.createElement("div", { style: hintStyle }, t("sessions.autoObserveHint")),
 					bound.map((s) => React.createElement("div", { key: s.id, style: rowList },
 						React.createElement("span", { style: { flex: 1, fontSize: 12 } },
 							L("sessions.boundRow", { name: nameOf(s), modes: modesOf(s) })),

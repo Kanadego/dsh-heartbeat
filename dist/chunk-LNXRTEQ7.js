@@ -32,12 +32,15 @@ import {
   sendWeeklyReadyHint,
   surfaceSeed,
   weeklyDue
-} from "./chunk-7Y2ND6WQ.js";
+} from "./chunk-YRNPTSCK.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
   setCurrentDeliveryId
 } from "./chunk-5CVAW5AS.js";
+import {
+  loadBindings
+} from "./chunk-YD2K4HNT.js";
 import {
   dedupeItems,
   inboxCount,
@@ -46,14 +49,11 @@ import {
   inboxRemoveIds
 } from "./chunk-2PAD7BXK.js";
 import {
-  loadBindings
-} from "./chunk-77UYDI2A.js";
-import {
   inHhMmWindow,
   localDayKey,
   minutesOfDay,
   snapshotIfDue
-} from "./chunk-35V676PI.js";
+} from "./chunk-DMQ6LN2K.js";
 import {
   MAX_TOUCHES_PER_RUN,
   PARTITIONS,
@@ -78,7 +78,7 @@ import {
   readJournalTexts,
   runDeterministicAging,
   syncProjectsState
-} from "./chunk-YAQRQ2AE.js";
+} from "./chunk-6MJ6YUYH.js";
 import {
   FileLockTimeoutError,
   decryptFile,
@@ -2810,7 +2810,7 @@ function loadCursors(file) {
 async function autoRemoveBinding(deps, sessionId, reason) {
   const auditFile = deps.paths.logsDir + "/heartbeat.jsonl";
   try {
-    const { removeBinding } = await import("./bindings-LTSGGNIH.js");
+    const { removeBinding } = await import("./bindings-ICVRZK3Q.js");
     if (removeBinding(deps.guard, deps.paths.settingsDir, sessionId)) {
       clearBrokenStrikes(deps.guard, deps.paths.settingsDir, sessionId);
       appendAuditLine(auditFile, { event: "binding_auto_removed", sessionId, reason });
@@ -2836,7 +2836,7 @@ async function observeBoundSessions(bc) {
   throwIfAborted(bc.signal, "observe");
   const { deps, now } = bc;
   const { guard, paths } = deps;
-  const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-LTSGGNIH.js");
+  const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-ICVRZK3Q.js");
   const { inboxAppend, inboxFilePath: inboxFilePath2 } = await import("./inbox-ENMGWIMC.js");
   const data = loadBindings2(guard, paths.settingsDir);
   const targets = observeTargets(data);
@@ -2899,7 +2899,7 @@ async function observeBoundSessions(bc) {
 var TOKEN_SAVER_ACTIVITY_SCAN = 200;
 async function userActiveInBoundSessions(deps) {
   try {
-    const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-LTSGGNIH.js");
+    const { loadBindings: loadBindings2, observeTargets } = await import("./bindings-ICVRZK3Q.js");
     const targets = observeTargets(loadBindings2(deps.guard, deps.paths.settingsDir));
     if (targets.length === 0) return false;
     const cursors = loadCursors(path6.join(deps.paths.dataDir, "cursors.json")).sessions;
@@ -3488,7 +3488,7 @@ async function deliverPackage(bc, materials, opts) {
   const { deps, now } = bc;
   const { guard, paths, policy } = deps;
   const homeId = bc.agent?.session?.id ?? null;
-  const { loadBindings: loadBindings2, deliverTargets } = await import("./bindings-LTSGGNIH.js");
+  const { loadBindings: loadBindings2, deliverTargets } = await import("./bindings-ICVRZK3Q.js");
   const data = loadBindings2(guard, paths.settingsDir);
   const auditFile = paths.logsDir + "/heartbeat.jsonl";
   const seenTargets = /* @__PURE__ */ new Set();
@@ -4063,7 +4063,7 @@ async function expressionPhases(bc) {
   const digest = buildDigest(guard, paths, policy, { windowClass: decision.window.cls });
   const visionAgent = bc.agent;
   const runScreenVision = async () => {
-    const { describeScreenVision } = await import("./vision-3X6VJA6L.js");
+    const { describeScreenVision } = await import("./vision-HW77JB5Y.js");
     const screenVision = await describeScreenVision(guard, paths, {
       moduleUrl: import.meta.url,
       signal: bc.signal,
@@ -5085,6 +5085,9 @@ function startOrchestrator(deps) {
 }
 
 export {
+  parseArchivedSessionIds,
+  loadArchivedSessionIds,
+  isArchivedSession,
   BeatAbortedError,
   throwIfAborted,
   DISPOSE_ABORT_TEXT,
@@ -5135,8 +5138,6 @@ export {
   buildSeedReportTool,
   agentTurn,
   nativeVisionTurn,
-  parseArchivedSessionIds,
-  isArchivedSession,
   isSubagentSession,
   checkDeliverySession,
   loadCursors,
@@ -5164,4 +5165,4 @@ export {
   runIntervalTick,
   startOrchestrator
 };
-//# sourceMappingURL=chunk-LIOHQEJD.js.map
+//# sourceMappingURL=chunk-LNXRTEQ7.js.map

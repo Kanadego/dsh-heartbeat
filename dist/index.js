@@ -36,6 +36,7 @@ import {
   inQuietHours,
   isArchivedSession,
   isSubagentSession,
+  loadArchivedSessionIds,
   notepadFilePath,
   notepadView,
   parseArchivedSessionIds,
@@ -51,7 +52,7 @@ import {
   sessionEvents,
   startOrchestrator,
   writeNote
-} from "./chunk-LIOHQEJD.js";
+} from "./chunk-LNXRTEQ7.js";
 import {
   clearFocusState,
   readFocusState,
@@ -83,21 +84,23 @@ import {
   scanPending,
   seedBookFile,
   seedsFilePath
-} from "./chunk-7Y2ND6WQ.js";
+} from "./chunk-YRNPTSCK.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
   setRuntime
 } from "./chunk-5CVAW5AS.js";
-import "./chunk-2PAD7BXK.js";
 import {
   addBinding,
   loadBindings,
-  removeBinding
-} from "./chunk-77UYDI2A.js";
+  releaseFocusBindings,
+  removeBinding,
+  setFocusBinding
+} from "./chunk-YD2K4HNT.js";
+import "./chunk-2PAD7BXK.js";
 import {
   localDayKey
-} from "./chunk-35V676PI.js";
+} from "./chunk-DMQ6LN2K.js";
 import {
   PARTITIONS,
   activeUntilOf,
@@ -112,7 +115,7 @@ import {
   resolveProjectsTtlDays,
   statusOf,
   updateUserPolicy
-} from "./chunk-YAQRQ2AE.js";
+} from "./chunk-6MJ6YUYH.js";
 import {
   dshHomeDir,
   initWorkspace,
@@ -194,112 +197,9 @@ function resolveQuietHours(startRaw, endRaw, current) {
   };
 }
 
-// src/rpc.ts
-import fs4 from "fs";
-import path4 from "path";
-
-// src/browse/interests-edit.ts
+// src/statusbar/time-inject.ts
 import fs2 from "fs";
 import path2 from "path";
-var MAX_INTERESTS = 32;
-var MAX_INTEREST_LEN = 60;
-var MAX_WINDOWS = 6;
-var HHMM2 = /^([01]\d|2[0-3]):([0-5]\d)$/;
-function userInterestsPath(paths) {
-  return path2.join(paths.settingsDir, "interests.json");
-}
-function factoryInterestsPath(paths) {
-  return path2.join(paths.configDir, "interests.json");
-}
-function readDoc(file) {
-  try {
-    const raw = JSON.parse(fs2.readFileSync(file, "utf8"));
-    if (!Array.isArray(raw.interests)) return null;
-    return { ...raw, interests: raw.interests.map(String) };
-  } catch {
-    return null;
-  }
-}
-function readEffective(paths) {
-  return readDoc(userInterestsPath(paths)) ?? readDoc(factoryInterestsPath(paths)) ?? { interests: [] };
-}
-function ensureUserLayer(guard, paths) {
-  const existing = readDoc(userInterestsPath(paths));
-  if (existing) return existing;
-  const doc = readDoc(factoryInterestsPath(paths)) ?? { interests: [] };
-  saveDoc(guard, userInterestsPath(paths), doc);
-  return doc;
-}
-function saveDoc(guard, file, doc) {
-  fs2.mkdirSync(path2.dirname(file), { recursive: true });
-  fs2.writeFileSync(guard.assert(file), JSON.stringify(doc, null, 2), "utf8");
-}
-function normalizeInterest(text) {
-  return text.trim().replace(/\s+/g, " ");
-}
-function addInterest(guard, paths, rawText) {
-  const text = normalizeInterest(rawText);
-  if (!text) return { ok: false, reason: "empty", doc: readEffective(paths) };
-  if (text.length > MAX_INTEREST_LEN) {
-    return { ok: false, reason: `too-long (max ${MAX_INTEREST_LEN})`, doc: readEffective(paths) };
-  }
-  const current = readEffective(paths);
-  if (current.interests.some((t) => normalizeInterest(t).toLowerCase() === text.toLowerCase())) {
-    return { ok: false, reason: "duplicate", doc: current };
-  }
-  if (current.interests.length >= MAX_INTERESTS) {
-    return { ok: false, reason: `cap (${MAX_INTERESTS})`, doc: current };
-  }
-  const doc = ensureUserLayer(guard, paths);
-  doc.interests.push(text);
-  saveDoc(guard, userInterestsPath(paths), doc);
-  return { ok: true, doc };
-}
-function removeInterest(guard, paths, rawText) {
-  const current = readEffective(paths);
-  const text = normalizeInterest(rawText);
-  if (!current.interests.some((t) => normalizeInterest(t) === text)) {
-    return { ok: false, reason: "not-found", doc: current };
-  }
-  const doc = ensureUserLayer(guard, paths);
-  doc.interests = doc.interests.filter((t) => normalizeInterest(t) !== text);
-  saveDoc(guard, userInterestsPath(paths), doc);
-  return { ok: true, doc };
-}
-function parseWindow(w) {
-  if (typeof w !== "object" || w === null) return { ok: false, reason: "not-an-object" };
-  const { id, start, end } = w;
-  if (typeof start !== "string" || !HHMM2.test(start)) return { ok: false, reason: `bad start ${JSON.stringify(start)}` };
-  if (typeof end !== "string" || !HHMM2.test(end)) return { ok: false, reason: `bad end ${JSON.stringify(end)}` };
-  if (start >= end) return { ok: false, reason: `start ${start} must be before end ${end}` };
-  return { ok: true, window: { id: typeof id === "string" && id ? id : `${start}-${end}`, start, end } };
-}
-function setWanderWindows(guard, paths, rawWindows) {
-  const fail2 = (reason) => ({ ok: false, reason, doc: readEffective(paths) });
-  if (!Array.isArray(rawWindows)) return fail2("windows-must-be-array");
-  if (rawWindows.length === 0) return fail2("at-least-one-window");
-  if (rawWindows.length > MAX_WINDOWS) return fail2(`cap (${MAX_WINDOWS})`);
-  const windows = [];
-  for (const raw of rawWindows) {
-    const parsed = parseWindow(raw);
-    if (!parsed.ok) return fail2(parsed.reason);
-    windows.push(parsed.window);
-  }
-  const sorted = [...windows].sort((a, b) => a.start.localeCompare(b.start));
-  for (let i = 1; i < sorted.length; i += 1) {
-    if (sorted[i].start < sorted[i - 1].end) {
-      return fail2(`windows overlap: ${sorted[i - 1].id} / ${sorted[i].id}`);
-    }
-  }
-  const doc = ensureUserLayer(guard, paths);
-  doc._schedule = { ...doc._schedule, windows };
-  saveDoc(guard, userInterestsPath(paths), doc);
-  return { ok: true, doc };
-}
-
-// src/statusbar/time-inject.ts
-import fs3 from "fs";
-import path3 from "path";
 
 // src/statusbar/track.ts
 var capabilityCache = /* @__PURE__ */ new Map();
@@ -480,11 +380,11 @@ function lastMessageTime(session) {
   return void 0;
 }
 function timeInjectStatePath(dataDir) {
-  return path3.join(dataDir, "time-inject-state.json");
+  return path2.join(dataDir, "time-inject-state.json");
 }
 function loadTimeInjectState(guard, dataDir) {
   try {
-    const parsed = JSON.parse(fs3.readFileSync(guard.assert(timeInjectStatePath(dataDir)), "utf8"));
+    const parsed = JSON.parse(fs2.readFileSync(guard.assert(timeInjectStatePath(dataDir)), "utf8"));
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
@@ -553,6 +453,139 @@ ${statusLine}`;
       return decision;
     }
   }, { prepend: true });
+}
+
+// src/core/auto-bind.ts
+function registerAutoBinding(ctx, opts) {
+  return ctx.on("agent/pre-step", async (payload, next) => {
+    const decision = await next();
+    if (decision.kind === "reject" || payload.signal?.aborted) return decision;
+    if (payload.step !== 1 || !opts.enabled()) return decision;
+    const session = payload.agent?.session;
+    const sessionId = session?.id;
+    if (!sessionId) return decision;
+    if (homeSessionId(opts.guard, opts.paths) === sessionId) return decision;
+    if (isSubagentSession(session)) return decision;
+    if (isArchivedSession(loadArchivedSessionIds(), sessionId)) return decision;
+    if (!turnOriginIsUserSplice(session)) return decision;
+    try {
+      const result = setFocusBinding(opts.guard, opts.paths.settingsDir, sessionId);
+      if (result.bound || result.released.length > 0) {
+        appendAuditLine(opts.paths.logsDir + "/heartbeat.jsonl", {
+          event: "binding_auto_focus",
+          sessionId,
+          bound: result.bound,
+          released: result.released.slice(0, 5)
+        });
+      }
+    } catch (e) {
+      opts.logger?.warn("heartbeat: auto bind skipped (%s)", String(e).slice(0, 120));
+    }
+    return decision;
+  });
+}
+
+// src/rpc.ts
+import fs4 from "fs";
+import path4 from "path";
+
+// src/browse/interests-edit.ts
+import fs3 from "fs";
+import path3 from "path";
+var MAX_INTERESTS = 32;
+var MAX_INTEREST_LEN = 60;
+var MAX_WINDOWS = 6;
+var HHMM2 = /^([01]\d|2[0-3]):([0-5]\d)$/;
+function userInterestsPath(paths) {
+  return path3.join(paths.settingsDir, "interests.json");
+}
+function factoryInterestsPath(paths) {
+  return path3.join(paths.configDir, "interests.json");
+}
+function readDoc(file) {
+  try {
+    const raw = JSON.parse(fs3.readFileSync(file, "utf8"));
+    if (!Array.isArray(raw.interests)) return null;
+    return { ...raw, interests: raw.interests.map(String) };
+  } catch {
+    return null;
+  }
+}
+function readEffective(paths) {
+  return readDoc(userInterestsPath(paths)) ?? readDoc(factoryInterestsPath(paths)) ?? { interests: [] };
+}
+function ensureUserLayer(guard, paths) {
+  const existing = readDoc(userInterestsPath(paths));
+  if (existing) return existing;
+  const doc = readDoc(factoryInterestsPath(paths)) ?? { interests: [] };
+  saveDoc(guard, userInterestsPath(paths), doc);
+  return doc;
+}
+function saveDoc(guard, file, doc) {
+  fs3.mkdirSync(path3.dirname(file), { recursive: true });
+  fs3.writeFileSync(guard.assert(file), JSON.stringify(doc, null, 2), "utf8");
+}
+function normalizeInterest(text) {
+  return text.trim().replace(/\s+/g, " ");
+}
+function addInterest(guard, paths, rawText) {
+  const text = normalizeInterest(rawText);
+  if (!text) return { ok: false, reason: "empty", doc: readEffective(paths) };
+  if (text.length > MAX_INTEREST_LEN) {
+    return { ok: false, reason: `too-long (max ${MAX_INTEREST_LEN})`, doc: readEffective(paths) };
+  }
+  const current = readEffective(paths);
+  if (current.interests.some((t) => normalizeInterest(t).toLowerCase() === text.toLowerCase())) {
+    return { ok: false, reason: "duplicate", doc: current };
+  }
+  if (current.interests.length >= MAX_INTERESTS) {
+    return { ok: false, reason: `cap (${MAX_INTERESTS})`, doc: current };
+  }
+  const doc = ensureUserLayer(guard, paths);
+  doc.interests.push(text);
+  saveDoc(guard, userInterestsPath(paths), doc);
+  return { ok: true, doc };
+}
+function removeInterest(guard, paths, rawText) {
+  const current = readEffective(paths);
+  const text = normalizeInterest(rawText);
+  if (!current.interests.some((t) => normalizeInterest(t) === text)) {
+    return { ok: false, reason: "not-found", doc: current };
+  }
+  const doc = ensureUserLayer(guard, paths);
+  doc.interests = doc.interests.filter((t) => normalizeInterest(t) !== text);
+  saveDoc(guard, userInterestsPath(paths), doc);
+  return { ok: true, doc };
+}
+function parseWindow(w) {
+  if (typeof w !== "object" || w === null) return { ok: false, reason: "not-an-object" };
+  const { id, start, end } = w;
+  if (typeof start !== "string" || !HHMM2.test(start)) return { ok: false, reason: `bad start ${JSON.stringify(start)}` };
+  if (typeof end !== "string" || !HHMM2.test(end)) return { ok: false, reason: `bad end ${JSON.stringify(end)}` };
+  if (start >= end) return { ok: false, reason: `start ${start} must be before end ${end}` };
+  return { ok: true, window: { id: typeof id === "string" && id ? id : `${start}-${end}`, start, end } };
+}
+function setWanderWindows(guard, paths, rawWindows) {
+  const fail2 = (reason) => ({ ok: false, reason, doc: readEffective(paths) });
+  if (!Array.isArray(rawWindows)) return fail2("windows-must-be-array");
+  if (rawWindows.length === 0) return fail2("at-least-one-window");
+  if (rawWindows.length > MAX_WINDOWS) return fail2(`cap (${MAX_WINDOWS})`);
+  const windows = [];
+  for (const raw of rawWindows) {
+    const parsed = parseWindow(raw);
+    if (!parsed.ok) return fail2(parsed.reason);
+    windows.push(parsed.window);
+  }
+  const sorted = [...windows].sort((a, b) => a.start.localeCompare(b.start));
+  for (let i = 1; i < sorted.length; i += 1) {
+    if (sorted[i].start < sorted[i - 1].end) {
+      return fail2(`windows overlap: ${sorted[i - 1].id} / ${sorted[i].id}`);
+    }
+  }
+  const doc = ensureUserLayer(guard, paths);
+  doc._schedule = { ...doc._schedule, windows };
+  saveDoc(guard, userInterestsPath(paths), doc);
+  return { ok: true, doc };
 }
 
 // src/rpc.ts
@@ -777,7 +810,7 @@ function buildEndpoints(deps, isLive) {
     },
     "bindings.remove"(p) {
       const id = String(p.sessionId ?? "");
-      const removed = removeBinding(guard, paths.settingsDir, id);
+      const removed = removeBinding(guard, paths.settingsDir, id, { remember: true });
       const homeReset = resetHomeSession(guard, paths, id);
       return ok({ removed, homeReset });
     },
@@ -855,7 +888,7 @@ function buildEndpoints(deps, isLive) {
         return err("bad-request", "config.set needs a patch object");
       }
       const keys = Object.keys(patch).filter(
-        (k) => ["intervalMin", "maxDailySend", "timeInjectMin", "statusbar", "idleMode", "tokenSaver", "visionEngine", "concludeSilentTurn", "psyEnabled", "quietStart", "quietEnd", "projectsTtlDays"].includes(k)
+        (k) => ["intervalMin", "maxDailySend", "timeInjectMin", "statusbar", "idleMode", "tokenSaver", "visionEngine", "concludeSilentTurn", "psyEnabled", "quietStart", "quietEnd", "projectsTtlDays", "autoObserve"].includes(k)
       );
       if (keys.length === 0) return err("bad-request", "config.set has no recognized field");
       try {
@@ -1047,7 +1080,7 @@ function buildEndpoints(deps, isLive) {
     async "migrate.export"(p) {
       const passphrase = String(p.passphrase ?? "");
       if (!passphrase) return err("bad-request", "\u9700\u8981\u8BBE\u7F6E\u53E3\u4EE4");
-      const { collectMigrationEntries, encryptContainer } = await import("./migrate-E2AHEXT4.js");
+      const { collectMigrationEntries, encryptContainer } = await import("./migrate-VT4XMXSV.js");
       const { entries } = collectMigrationEntries(guard, paths);
       if (entries.length === 0) return err("bad-request", "\u6CA1\u6709\u53EF\u6253\u5305\u7684\u8BB0\u5FC6\u6587\u4EF6\uFF08data/ \u662F\u7A7A\u7684\uFF09");
       const out = path4.join(paths.exportsDir, `heartbeat-memory-${localDayKey()}.hbmig`);
@@ -1059,7 +1092,7 @@ function buildEndpoints(deps, isLive) {
       const passphrase = String(p.passphrase ?? "");
       const file = String(p.file ?? "");
       if (!passphrase || !file) return err("bad-request", "\u9700\u8981\u5BB9\u5668\u8DEF\u5F84\u4E0E\u53E3\u4EE4");
-      const { decryptContainer, applyMigrationEntries } = await import("./migrate-E2AHEXT4.js");
+      const { decryptContainer, applyMigrationEntries } = await import("./migrate-VT4XMXSV.js");
       let text;
       try {
         text = fs4.readFileSync(file, "utf8");
@@ -2341,7 +2374,10 @@ function apply(ctx, config = {}) {
     // 所以这里直接给 resolver 的现值而不是内存 ref。
     projectsTtlDays: resolveProjectsTtlDays(guard, paths.dataDir),
     quietStart: getRuntime().policy.gate.quietHours.start,
-    quietEnd: getRuntime().policy.gate.quietHours.end
+    quietEnd: getRuntime().policy.gate.quietHours.end,
+    // v2.5: focus-following observation lives in the user policy layer, so the
+    // card reads it off the live policy rather than ui.json.
+    autoObserve: getRuntime().policy.bindings?.autoObserve === true
   });
   const uiSet = (patch) => {
     if (patch.projectsTtlDays !== void 0) {
@@ -2354,6 +2390,25 @@ function apply(ctx, config = {}) {
     if (typeof patch.psyEnabled === "boolean") {
       updateUserPolicy(guard, paths.settingsDir, { profile: { psyEnabled: patch.psyEnabled } });
       getRuntime().policy.profile.psyEnabled = patch.psyEnabled;
+    }
+    if (typeof patch.autoObserve === "boolean") {
+      updateUserPolicy(guard, paths.settingsDir, { bindings: { autoObserve: patch.autoObserve } });
+      const live = getRuntime().policy;
+      live.bindings = { ...live.bindings ?? {}, autoObserve: patch.autoObserve };
+      if (!patch.autoObserve) {
+        try {
+          const released = releaseFocusBindings(guard, paths.settingsDir);
+          if (released.length) {
+            appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), {
+              event: "binding_auto_release",
+              reason: "switch-off",
+              released: released.slice(0, 5)
+            });
+          }
+        } catch (e) {
+          ctx.logger.warn("heartbeat: auto release skipped (%s)", String(e).slice(0, 120));
+        }
+      }
     }
     if (patch.quietStart !== void 0 || patch.quietEnd !== void 0) {
       const next = resolveQuietHours(patch.quietStart, patch.quietEnd, getRuntime().policy.gate.quietHours);
@@ -2503,6 +2558,15 @@ function apply(ctx, config = {}) {
     });
     return void 0;
   }, "heartbeat: time injection");
+  ctx.effect(() => {
+    registerAutoBinding(ctx, {
+      guard,
+      paths,
+      enabled: () => getRuntime().policy.bindings?.autoObserve === true,
+      logger: ctx.logger
+    });
+    return void 0;
+  }, "heartbeat: auto binding");
   ctx.effect(() => {
     return () => {
       presetDisposed = true;

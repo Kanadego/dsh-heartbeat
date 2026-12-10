@@ -112,8 +112,10 @@ interface RpcDeps {
       idleMode: boolean;
       tokenSaver: boolean;
       psyEnabled: boolean;
+      /** v2.5: focus-following observation, stored in the user policy layer. */
+      autoObserve: boolean;
     };
-    set(patch: UiConfig & { psyEnabled?: boolean }): void;
+    set(patch: UiConfig & { psyEnabled?: boolean; autoObserve?: boolean }): void;
   };
 }
 
@@ -397,7 +399,9 @@ function buildEndpoints(deps: Omit<RpcDeps, 'ctx'>, isLive: (sessionId: string) 
 
     'bindings.remove'(p) {
       const id = String(p.sessionId ?? '');
-      const removed = removeBinding(guard, paths.settingsDir, id);
+      // remember: a user unbind must survive the next message in that session
+      // (v2.5 auto-focus would otherwise re-add it) — see removeBinding.
+      const removed = removeBinding(guard, paths.settingsDir, id, { remember: true });
       // H-09/H-45: one shared release path — gate.json, the home_reset audit
       // line and the orchestrator's cached agent — instead of an inline delete
       // that silently left the in-memory home behind.
@@ -493,7 +497,7 @@ function buildEndpoints(deps: Omit<RpcDeps, 'ctx'>, isLive: (sessionId: string) 
         return err('bad-request', 'config.set needs a patch object');
       }
       const keys = Object.keys(patch).filter((k) =>
-        ['intervalMin', 'maxDailySend', 'timeInjectMin', 'statusbar', 'idleMode', 'tokenSaver', 'visionEngine', 'concludeSilentTurn', 'psyEnabled', 'quietStart', 'quietEnd', 'projectsTtlDays'].includes(k),
+        ['intervalMin', 'maxDailySend', 'timeInjectMin', 'statusbar', 'idleMode', 'tokenSaver', 'visionEngine', 'concludeSilentTurn', 'psyEnabled', 'quietStart', 'quietEnd', 'projectsTtlDays', 'autoObserve'].includes(k),
       );
       if (keys.length === 0) return err('bad-request', 'config.set has no recognized field');
       try {

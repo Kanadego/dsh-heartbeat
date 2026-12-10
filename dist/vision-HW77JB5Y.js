@@ -2,19 +2,19 @@ import {
   BeatAbortedError,
   burnUnlocked,
   unlockShot
-} from "./chunk-LIOHQEJD.js";
+} from "./chunk-LNXRTEQ7.js";
 import "./chunk-4OQXAHU5.js";
-import "./chunk-7Y2ND6WQ.js";
+import "./chunk-YRNPTSCK.js";
 import "./chunk-5CVAW5AS.js";
+import "./chunk-YD2K4HNT.js";
 import "./chunk-2PAD7BXK.js";
-import "./chunk-77UYDI2A.js";
-import "./chunk-35V676PI.js";
+import "./chunk-DMQ6LN2K.js";
 import {
   isActive,
   loadProfile,
   loadProjectsState,
   profileFilePath
-} from "./chunk-YAQRQ2AE.js";
+} from "./chunk-6MJ6YUYH.js";
 import {
   ensureTmpDir
 } from "./chunk-NIZMKK7U.js";
@@ -422,4 +422,4 @@ export {
   resolveVisionEnginePrecedence,
   scrubShotPath
 };
-//# sourceMappingURL=vision-3X6VJA6L.js.map
+//# sourceMappingURL=vision-HW77JB5Y.js.map

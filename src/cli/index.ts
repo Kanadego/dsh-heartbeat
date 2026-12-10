@@ -905,7 +905,7 @@ async function verbBind(c: CliCtx): Promise<number> {
         console.error('usage: bind remove <sessionId>');
         return 1;
       }
-      console.log(removeBinding(guard, paths.settingsDir, id) ? `UNBOUND ${id}` : 'NOT_FOUND');
+      console.log(removeBinding(guard, paths.settingsDir, id, { remember: true }) ? `UNBOUND ${id}` : 'NOT_FOUND');
       // Unbinding the HOME session resets it: the next beat creates a fresh
       // dedicated session (the old one goes quiet after restart). H-09/H-45:
       // the shared path also drops the orchestrator's cached agent — the

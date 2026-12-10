@@ -24,6 +24,27 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 
 ---
 
+## 未发布
+
+### 自动跟随当前会话（`bindings.autoObserve`）
+
+#### 用户能感知的变化
+
+- 新增可选开关 `bindings.autoObserve`（面板「会话」页顶部的「自动跟随当前会话」，或用户策略 `settings/policy.json`，默认关）。打开后不必再手动点「观察」：你在哪个会话说话，它就自动成为观察目标；切到别的会话说话后，上一个自动加入的观察自动解绑，绑定列表不会越积越长。
+- 自动跟随只开观察、不开投递；投递仍以会话页设置为准。
+- 手动开或关过的会话属于你，自动跟随不会改动它。
+- 手动「解绑」也是决定：解绑后的会话不会在下一句话里被自动加回来（要恢复就手动再绑一次）。
+- 关掉开关时会一并放掉它自己加的那条观察，不会留着继续看你上一个会话。
+
+#### 开发者与 Agent 可见的变化
+
+- `SessionBinding` 新增可选 `auto: boolean`；自动绑定走 `setFocusBinding()`，手动 `addBinding()` 会清除 `auto` 标记、把该行交还给用户。
+- 新模块 `src/core/auto-bind.ts`：挂在 `agent/pre-step`，仅在 `step === 1`、本轮由真实用户消息开启、且不是引擎室/子代理/归档会话时生效。
+- 审计事件新增 `binding_auto_focus`（`sessionId`、`bound`、`released`）。
+- `config.get` 增加 `autoObserve` 字段，`config.set` 接受同名键；写入用户策略层并即时改内存 policy，面板无需重载。
+
+---
+
 <details open>
 <summary><b>v2.5.x</b></summary>
 
