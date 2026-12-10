@@ -89,6 +89,31 @@ function tmpEncName(target: string): string {
   return path.join(workspace().tmpDir, `.${path.basename(target)}.${randomUUID().slice(0, 8)}.enc`);
 }
 
+/**
+ * Make sure a scratch name has a directory to land in before it is used.
+ *
+ * executeBurn() removes the whole data/tmp tree, and a fresh process rebuilds
+ * it in initWorkspace(); the process that DID the burn keeps running with the
+ * directory gone, so its next container write would otherwise die on
+ * ENOENT: open '...\data\tmp\.<name>.<uuid>.plain|.enc'. Every site that
+ * stages a tmpPlainName/tmpEncName on disk calls this first: key creation and
+ * decoding (masterKey), container write (writeContainer), plaintext write
+ * (writeText), legacy container read (readContainer's v1 branch) and the
+ * decryptFile output window.
+ *
+ * fsImpl must be the SAME implementation the caller writes with (tests inject
+ * one to observe the write order); defaulting to node:fs covers the key paths.
+ * The existence probe deliberately uses the REAL fs, not fsImpl: the injected
+ * implementations in tests/profile-store-lock.test.ts are call-recording
+ * stand-ins with no existsSync, and they assert the exact write sequence. When
+ * data/tmp already exists (the normal case) no extra mkdir reaches them.
+ */
+function ensureTmpDir(fsImpl: typeof fs = fs): void {
+  const dir = workspace().tmpDir;
+  if (fs.existsSync(dir)) return;
+  fsImpl.mkdirSync(dir, { recursive: true });
+}
+
 function runVault(guard: PathGuard, args: string[]): void {
   if (!dpapiAvailable()) {
     throw new Error(
@@ -274,6 +299,9 @@ export function masterKey(guard: PathGuard): Buffer {
   if (cachedMasterKey) return cachedMasterKey;
   sweepVaultScratch();
   const file = guard.assert(vaultKeyPath());
+  // Key creation/decoding writes a DPAPI scratch window under data/tmp; after
+  // a burn that directory is gone while this process keeps running.
+  ensureTmpDir();
   if (fs.existsSync(file)) {
     cachedMasterKey = decodeKeyFile(guard, file);
     return cachedMasterKey;
@@ -331,6 +359,7 @@ function readContainer(guard: PathGuard, file: string): Buffer {
   const kind = containerKind(file);
   if (kind === 'v2') return decryptBlob(masterKey(guard), fs.readFileSync(file));
   if (kind === 'v1') {
+    ensureTmpDir();
     const tmp = tmpPlainName(file);
     try {
       legacyUnprotect(guard, file, tmp);
@@ -353,6 +382,7 @@ function readContainer(guard: PathGuard, file: string): Buffer {
 function writeContainer(guard: PathGuard, file: string, data: Buffer, fsImpl: typeof fs = fs): void {
   const f = guard.assert(file);
   fsImpl.mkdirSync(path.dirname(f), { recursive: true });
+  ensureTmpDir(fsImpl);
   const enc = tmpEncName(f);
   let fd: number | null = null;
   try {
@@ -420,6 +450,7 @@ export function readText(guard: PathGuard, file: string, fallback = ''): string 
 export function writeText(guard: PathGuard, file: string, content: string, fsImpl: typeof fs = fs): void {
   const f = guard.assert(file);
   fsImpl.mkdirSync(path.dirname(f), { recursive: true });
+  ensureTmpDir(fsImpl);
   const tmp = tmpPlainName(f);
   let fd: number | null = null;
   try {
@@ -465,6 +496,7 @@ export function decryptFile(guard: PathGuard, inFile: string, outFile: string): 
   const inPath = guard.assert(inFile);
   const outPath = guard.assert(outFile);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  ensureTmpDir();
   const data = readContainer(guard, inPath);
   const tmp = tmpPlainName(outPath);
   try {
