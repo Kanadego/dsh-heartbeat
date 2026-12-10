@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { initWorkspace, resetWorkspaceForTest, workspace } from '../src/core/paths.js';
 import { createPathGuard } from '../src/core/path-guard.js';
-import { addBinding, bindingsFilePath, loadBindings } from '../src/core/bindings.js';
+import { addBinding, bindingsFilePath, loadBindings, removeBinding } from '../src/core/bindings.js';
 import { registerAutoBinding, type PreStepPayload } from '../src/core/auto-bind.js';
 import { gateFilePath } from '../src/core/orchestrator.js';
 import { saveEncryptedText } from '../src/vault/vault.js';
@@ -148,6 +148,14 @@ test('a manual binding on the focused session is left alone', async () => {
   const b = loadBindings(guard, workspace().settingsDir).bindings.find((x) => x.sessionId === 'session-m')!;
   assert.equal(b.auto, undefined, 'no auto marker on a user-made binding');
   assert.equal(b.addedAt, manual.addedAt);
+});
+
+test('a user unbind is not undone by the next turn in that session', async () => {
+  const run = harness();
+  await run(userTurn('session-a'));
+  assert.equal(removeBinding(guard, workspace().settingsDir, 'session-a', { remember: true }), true);
+  await run(userTurn('session-a'));
+  assert.deepEqual(ids(), [], 'the unbind survives the next message');
 });
 
 test('moving the focus away from an auto binding releases it', async () => {

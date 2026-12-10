@@ -391,7 +391,9 @@ function buildEndpoints(deps: Omit<RpcDeps, 'ctx'>, isLive: (sessionId: string) 
 
     'bindings.remove'(p) {
       const id = String(p.sessionId ?? '');
-      const removed = removeBinding(guard, paths.settingsDir, id);
+      // remember: a user unbind must survive the next message in that session
+      // (v2.5 auto-focus would otherwise re-add it) — see removeBinding.
+      const removed = removeBinding(guard, paths.settingsDir, id, { remember: true });
       // H-09/H-45: one shared release path — gate.json, the home_reset audit
       // line and the orchestrator's cached agent — instead of an inline delete
       // that silently left the in-memory home behind.

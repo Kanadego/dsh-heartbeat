@@ -17,6 +17,7 @@ import { resolveQuietHours } from './config/quiet-hours.js';
 import { deepMerge } from './config/schema.js';
 import { setRuntime, getRuntime, getCurrentDeliveryId } from './core/runtime.js';
 import { registerAutoBinding } from './core/auto-bind.js';
+import { releaseFocusBindings } from './core/bindings.js';
 import { startOrchestrator, applyHeartbeatInterval, homeSessionId, detachEngineRoomPersonTools, type OrchestratorDeps } from './core/orchestrator.js';
 import type { HostSession } from './core/orchestrator.js';
 import { checkDeliverySession, type DeliverySessionVerdict } from './core/session-gate.js';
@@ -601,6 +602,23 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
       updateUserPolicy(guard, paths.settingsDir, { bindings: { autoObserve: patch.autoObserve } });
       const live = getRuntime().policy;
       live.bindings = { ...(live.bindings ?? {}), autoObserve: patch.autoObserve };
+      // Turning the switch OFF must also drop the row the mechanism added:
+      // leaving it behind keeps observing the last session behind a switch the
+      // user just turned off (and the row looks manual, so nothing explains it).
+      if (!patch.autoObserve) {
+        try {
+          const released = releaseFocusBindings(guard, paths.settingsDir);
+          if (released.length) {
+            appendAuditLine(guard.assert(paths.logsDir + '/heartbeat.jsonl'), {
+              event: 'binding_auto_release',
+              reason: 'switch-off',
+              released: released.slice(0, 5),
+            });
+          }
+        } catch (e) {
+          ctx.logger.warn('heartbeat: auto release skipped (%s)', String(e).slice(0, 120));
+        }
+      }
     }
     // 静默时段（v2.2）：policy 用户层字段，与 psyEnabled 同理不写 ui.json。
     // runtime policy 是活引用（evaluateGate 每跳读它），改内存对象即下一跳生效。

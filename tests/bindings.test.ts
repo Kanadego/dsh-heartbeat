@@ -16,6 +16,7 @@ import {
   loadBindings,
   observeTargets,
   removeBinding,
+  releaseFocusBindings,
   saveBindings,
   setFocusBinding,
 } from '../src/core/bindings.js';
@@ -183,4 +184,56 @@ test('addBinding: a manual edit takes ownership and clears the auto flag', () =>
   setFocusBinding(guard, settingsDir, 'session-b');
   const a = read().bindings.find((x) => x.sessionId === 'session-a')!;
   assert.equal(a.observe, false, 'a user-edited row is not released with the focus');
+});
+// ── v2.5 auto-focus: a user unbind must not be undone by the next message ──
+
+test('removeBinding(remember): the focus hook does not resurrect a user unbind', () => {
+  setFocusBinding(guard, settingsDir, 'session-a');
+  assert.equal(removeBinding(guard, settingsDir, 'session-a', { remember: true }), true);
+  const r = setFocusBinding(guard, settingsDir, 'session-a');
+  assert.equal(r.bound, false, 'an explicitly unbound session stays unbound');
+  assert.deepEqual(read().bindings, [], 'no row is re-created');
+});
+
+test('removeBinding(remember): the exclusion survives a reload (file round-trip)', () => {
+  setFocusBinding(guard, settingsDir, 'session-a');
+  removeBinding(guard, settingsDir, 'session-a', { remember: true });
+  // The next turn (or a second process) reads the store fresh; loadBindings
+  // rebuilds the object from disk, so an undeclared field would vanish here.
+  assert.deepEqual(loadBindings(guard, settingsDir).autoExcluded, ['session-a']);
+  setFocusBinding(guard, settingsDir, 'session-a');
+  assert.deepEqual(read().bindings, []);
+});
+
+test('removeBinding without remember (automatic gate removal) stays re-bindable', () => {
+  setFocusBinding(guard, settingsDir, 'session-a');
+  removeBinding(guard, settingsDir, 'session-a');
+  setFocusBinding(guard, settingsDir, 'session-a');
+  assert.equal(loadBindings(guard, settingsDir).bindings[0]!.sessionId, 'session-a');
+});
+
+test('addBinding: a manual bind cancels an earlier unbind', () => {
+  setFocusBinding(guard, settingsDir, 'session-a');
+  removeBinding(guard, settingsDir, 'session-a', { remember: true });
+  const b = addBinding(guard, settingsDir, 'session-a', { observe: true });
+  assert.equal(b.auto, undefined);
+  assert.equal(loadBindings(guard, settingsDir).autoExcluded, undefined, 'the click has taken over');
+});
+
+test('releaseFocusBindings: switching the mechanism off drops the auto row', () => {
+  setFocusBinding(guard, settingsDir, 'session-a');
+  assert.deepEqual(releaseFocusBindings(guard, settingsDir), ['session-a']);
+  assert.deepEqual(read().bindings, []);
+  assert.deepEqual(releaseFocusBindings(guard, settingsDir), [], 'idempotent');
+});
+
+test('releaseFocusBindings: a manual row keeps observing', () => {
+  writeRaw([
+    { sessionId: 'session-manual', deliver: true, observe: true, addedAt: '2026-01-01T00:00:00.000Z' },
+    { sessionId: 'session-auto', deliver: false, observe: true, addedAt: '2026-01-02T00:00:00.000Z', auto: true },
+  ]);
+  assert.deepEqual(releaseFocusBindings(guard, settingsDir), ['session-auto']);
+  const rows = read().bindings;
+  assert.deepEqual(rows.map((b) => b.sessionId), ['session-manual']);
+  assert.equal(rows[0]!.observe, true, 'a manually observed row is not what the mechanism releases');
 });
