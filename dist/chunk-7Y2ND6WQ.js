@@ -1,9 +1,16 @@
 import {
-  appendAuditLine,
   inHhMmWindow,
   localDayKey,
   minutesOfDay
-} from "./chunk-CRRN6UD3.js";
+} from "./chunk-35V676PI.js";
+import {
+  appendAuditLine,
+  isActive,
+  isClosed,
+  loadProfile,
+  loadProjectsState,
+  profileFilePath
+} from "./chunk-YAQRQ2AE.js";
 import {
   loadEncryptedText,
   loadJson,
@@ -13,14 +20,78 @@ import {
   withFileLock,
   workspace,
   writeText
-} from "./chunk-GOLMRQRW.js";
+} from "./chunk-NIZMKK7U.js";
 import {
   atomicCreateFileSync,
   atomicWriteJsonSync
 } from "./chunk-66IUDHCY.js";
 
-// src/seeds/pool.ts
+// src/notify/notify.ts
 import path from "path";
+
+// src/core/ps.ts
+import { execFile } from "child_process";
+function runPowerShell(args, timeoutMs, signal) {
+  if (signal?.aborted) return Promise.resolve({ status: 1, stdout: "", stderr: "aborted" });
+  if (process.platform !== "win32") {
+    return Promise.resolve({ status: 1, stdout: "", stderr: `powershell unavailable on ${process.platform}` });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(r);
+    };
+    const onAbort = () => {
+      try {
+        child.kill();
+      } catch {
+      }
+      done({ status: 1, stdout: "", stderr: "aborted" });
+    };
+    const child = execFile(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", ...args],
+      { timeout: timeoutMs, encoding: "utf8", windowsHide: true },
+      (err, stdout, stderr) => {
+        const code = err?.code;
+        const status = err ? typeof code === "number" ? code : 1 : 0;
+        done({ status, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      }
+    );
+    child.on("error", () => {
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+function runPowerShellFile(script, args, timeoutMs, signal) {
+  return runPowerShell(["-File", script, ...args], timeoutMs, signal);
+}
+
+// src/notify/notify.ts
+async function runNotify(paths, args) {
+  const r = await runPowerShellFile(path.join(paths.assetsDir, "notify.ps1"), args, 2e4);
+  return { status: r.status, out: `${r.stdout}${r.stderr}`.trim() };
+}
+async function ensureRegistered(paths) {
+  const check = await runNotify(paths, ["-Check"]);
+  if (/REGISTERED: yes/.test(check.out)) return true;
+  const reg = await runNotify(paths, ["-RegisterOnly"]);
+  return reg.status === 0;
+}
+async function sendNewMessageHint(paths) {
+  const r = await runNotify(paths, ["-Title", "Heartbeat", "-Message", "\u6709\u65B0\u6D88\u606F"]);
+  return r.status === 0 && /TOAST_SENT/.test(r.out);
+}
+async function sendWeeklyReadyHint(paths) {
+  const r = await runNotify(paths, ["-Title", "\u5FC3\u8DF3\u5468\u62A5", "-Message", "\u672C\u671F\u5468\u62A5\u5DF2\u751F\u6210"]);
+  return r.status === 0 && /TOAST_SENT/.test(r.out);
+}
+
+// src/seeds/pool.ts
+import path2 from "path";
 
 // src/seeds/types.ts
 function emptySeedDb() {
@@ -94,7 +165,7 @@ function parseIso(v) {
   return Number.isFinite(t) ? t : 0;
 }
 function seedsFilePath(dataDir) {
-  return path.join(dataDir, "seeds.jsonl");
+  return path2.join(dataDir, "seeds.jsonl");
 }
 function loadPool(guard, file) {
   const raw = loadEncryptedText(guard, file);
@@ -383,7 +454,7 @@ function deleteSeed(guard, file, id, audit = NO_AUDIT) {
 }
 
 // src/ledger/ledger.ts
-import path2 from "path";
+import path3 from "path";
 import { randomUUID } from "crypto";
 var DAY_MS2 = 864e5;
 var LEDGER_HEADER = "# \u8D26\u672C\n";
@@ -391,23 +462,23 @@ var LEDGER_DONE_HEADER = "# \u8D26\u672C\u5F52\u6863\uFF08\u4E0D\u662F\u8D26\u67
 var CORRECTIONS_HEADER = "# \u9519\u9898\u672C\n";
 var CORRECTIONS_DONE_HEADER = "# \u9519\u9898\u672C\u5F52\u6863\uFF08\u4E0D\u662F\u9519\u9898\u672C\uFF1A\u8FD9\u91CC\u53EA\u653E\u5DF2\u590D\u76D8\u7684\u6761\u76EE\uFF09\n\n> \u7531\u5FC3\u8DF3\u81EA\u52A8\u7EF4\u62A4\uFF1A\u9519\u9898\u672C\u91CC\u52FE\u6389\u7684\u6761\u76EE\u4F1A\u4ECE corrections.md \u6458\u51FA\u6765\uFF0C\u539F\u6837\u8FFD\u52A0\u5230\u8FD9\u91CC\uFF1B\u624B\u7F16\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002\n";
 function ledgerFilePath(dataDir) {
-  return path2.join(dataDir, "ledger.md");
+  return path3.join(dataDir, "ledger.md");
 }
 function ledgerDoneFilePath(dataDir) {
-  return path2.join(dataDir, "ledger-done.md");
+  return path3.join(dataDir, "ledger-done.md");
 }
 function correctionsFilePath(dataDir) {
-  return path2.join(dataDir, "corrections.md");
+  return path3.join(dataDir, "corrections.md");
 }
 function correctionsDoneFilePath(dataDir) {
-  return path2.join(dataDir, "corrections-done.md");
+  return path3.join(dataDir, "corrections-done.md");
 }
 function doneFilePathFor(file) {
-  const ext = path2.extname(file);
+  const ext = path3.extname(file);
   return `${file.slice(0, file.length - ext.length)}-done${ext}`;
 }
 function doneHeaderFor(file) {
-  return path2.basename(file).toLowerCase().startsWith("corrections") ? CORRECTIONS_DONE_HEADER : LEDGER_DONE_HEADER;
+  return path3.basename(file).toLowerCase().startsWith("corrections") ? CORRECTIONS_DONE_HEADER : LEDGER_DONE_HEADER;
 }
 var LINE_RE = /^- \[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})\]\[(open|done)\]\[#([^\]\s]+)\] (.*)$/;
 function renderEntry(e) {
@@ -553,7 +624,7 @@ function markDone(guard, file, key, now = Date.now(), doneFile = doneFilePathFor
         // Hand-written ids may carry personal text; only generated 6-hex ids
         // are audited (the archive file name locates the row regardless).
         ...HEX_ID_RE.test(target.id) ? { id: target.id } : {},
-        archive: path2.basename(doneFile),
+        archive: path3.basename(doneFile),
         // The matched archive row's OWN stamp locates the swallowed line; the
         // done stamp below is this retry's fresh minute, useless for finding
         // the row it deduped against (N16② review 低4).
@@ -567,6 +638,31 @@ function markDone(guard, file, key, now = Date.now(), doneFile = doneFilePathFor
     return target;
   });
 }
+function recentDone(guard, doneFile, sinceMs, limit = 2, now = Date.now()) {
+  let entries = [];
+  try {
+    entries = readLedger(guard, doneFile, LEDGER_DONE_HEADER).entries;
+  } catch {
+    return [];
+  }
+  const stamped = [];
+  for (const e of entries) {
+    if (e.status !== "done") continue;
+    const t = ledgerDoneStampMs(e);
+    if (t === null || t <= sinceMs || t > now) continue;
+    stamped.push({ entry: e, t });
+  }
+  stamped.sort((a, b) => b.t - a.t);
+  return stamped.slice(0, Math.max(0, Math.floor(limit))).map((x) => x.entry);
+}
+function ledgerDoneStampMs(e) {
+  const [y, mo, d] = e.date.split("-").map(Number);
+  const [h, mi] = e.time.split(":").map(Number);
+  if (![y, mo, d, h, mi].every((n) => typeof n === "number" && Number.isFinite(n))) return null;
+  const dt = new Date(y, mo - 1, d, h, mi, 0, 0);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d || dt.getHours() !== h || dt.getMinutes() !== mi) return null;
+  return dt.getTime();
+}
 function scanPending(guard, file, now = Date.now()) {
   const { entries } = readLedger(guard, file);
   return entries.filter((e) => e.status === "open").sort((a, b) => a.date < b.date ? -1 : 1);
@@ -576,8 +672,12 @@ function pendingOlderThan(guard, file, days, now = Date.now()) {
   return scanPending(guard, file, now).filter((e) => e.date <= cutoff);
 }
 
+// src/browse/browse.ts
+import fs from "fs";
+import path5 from "path";
+
 // src/browse/preference.ts
-import path3 from "path";
+import path4 from "path";
 var DAY_MS3 = 864e5;
 var W_MIN = 0.5;
 var W_MAX = 2;
@@ -585,7 +685,7 @@ var SMOOTH_ADOPTED = 1;
 var SMOOTH_DELIVERED = 4;
 var DECAY_HALF_LIFE_DAYS = 30;
 function preferenceFilePath(dataDir) {
-  return path3.join(dataDir, "preference.json");
+  return path4.join(dataDir, "preference.json");
 }
 function num(v) {
   const n = Number(v);
@@ -653,14 +753,127 @@ function preferenceWeight(state, topic, now) {
   return Math.min(W_MAX, Math.max(W_MIN, rate / (SMOOTH_ADOPTED / SMOOTH_DELIVERED)));
 }
 
+// src/browse/project-focus.ts
+var HOUR_MS = 36e5;
+var DAY_MS4 = 864e5;
+var PROJECT_COOLDOWN_HOURS = 72;
+var PROJECT_MAX_PER_PROJECT = 3;
+var PROJECT_WINDOW_DAYS = 14;
+var PROJECT_MAX_PER_DAY = 2;
+var PROJECT_RENEW_BOOST_DAYS = 7;
+var PROJECT_BOOST = 1.5;
+var PROJECT_PICK_P = 0.25;
+var KEYWORD_MAX_CHARS = 20;
+var KEYWORD_MAX_PER_PROJECT = 2;
+var CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F]/g;
+var ZERO_WIDTH = /[\u200B-\u200F\uFEFF]/g;
+var QUOTES = /["'`\u2018\u2019\u201C\u201D]/g;
+var EDGE_PUNCT = /^[\s\p{P}]+|[\s\p{P}]+$/gu;
+function cleanProjectKeyword(raw) {
+  if (typeof raw !== "string") return "";
+  let s = raw.replace(CONTROL_CHARS, " ").replace(ZERO_WIDTH, "").replace(QUOTES, "");
+  s = s.replace(/\s+/g, " ").trim();
+  s = s.replace(EDGE_PUNCT, "").trim();
+  if (!s) return "";
+  const points = Array.from(s);
+  if (points.length > KEYWORD_MAX_CHARS) s = points.slice(0, KEYWORD_MAX_CHARS).join("");
+  return s.replace(EDGE_PUNCT, "").trim();
+}
+function deriveProjectKeywords(entry) {
+  if (!entry) return [];
+  const out = [];
+  for (const raw of [entry.topic, entry.subTopic, entry.content]) {
+    const word = cleanProjectKeyword(raw);
+    if (!word) continue;
+    if (out.includes(word)) continue;
+    out.push(word);
+    if (out.length >= KEYWORD_MAX_PER_PROJECT) break;
+  }
+  return out;
+}
+function parseMs(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+function lastWanderMs(project) {
+  const direct = parseMs(project.lastWanderedAt);
+  if (direct !== null) return direct;
+  let last = null;
+  for (const value of project.searches) {
+    const ms = parseMs(value);
+    if (ms !== null && (last === null || ms > last)) last = ms;
+  }
+  return last;
+}
+function renewedWithin(project, since) {
+  for (const value of Object.values(project.lastBySource)) {
+    const ms = parseMs(value);
+    if (ms !== null && ms >= since) return true;
+  }
+  return false;
+}
+function projectCandidates(state, profile, now, guard, dataDir) {
+  const byId = /* @__PURE__ */ new Map();
+  for (const entry of profile.partitions?.projects?.entries ?? []) {
+    if (!byId.has(entry.id)) byId.set(entry.id, entry);
+  }
+  const windowStart = now - PROJECT_WINDOW_DAYS * DAY_MS4;
+  const dayStart = now - DAY_MS4;
+  const boostStart = now - PROJECT_RENEW_BOOST_DAYS * DAY_MS4;
+  let dailyUsed = 0;
+  const candidates = [];
+  for (const project of state.projects) {
+    const searched = project.searches.map(parseMs).filter((ms) => ms !== null);
+    for (const ms of searched) {
+      if (ms > dayStart) dailyUsed += 1;
+    }
+    if (isClosed(project)) continue;
+    if (!isActive(project, now, guard, dataDir)) continue;
+    const entry = byId.get(project.id);
+    if (!entry || entry.partition !== "projects" || entry.validTo !== null) continue;
+    const lastMs = lastWanderMs(project);
+    if (lastMs !== null && now - lastMs < PROJECT_COOLDOWN_HOURS * HOUR_MS) continue;
+    let recent = 0;
+    for (const ms of searched) {
+      if (ms > windowStart) recent += 1;
+    }
+    if (recent >= PROJECT_MAX_PER_PROJECT) continue;
+    const keywords = deriveProjectKeywords(entry);
+    if (keywords.length === 0) continue;
+    candidates.push({
+      id: project.id,
+      keywords,
+      lastWanderedMs: lastMs ?? 0,
+      renewedWithin7d: renewedWithin(project, boostStart)
+    });
+  }
+  candidates.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return {
+    candidates,
+    daily: { used: dailyUsed, exhausted: dailyUsed >= PROJECT_MAX_PER_DAY }
+  };
+}
+function chooseProject(candidates, now, _rng = Math.random) {
+  void _rng;
+  let best = null;
+  let bestAge = Number.NEGATIVE_INFINITY;
+  for (const candidate of candidates) {
+    const effAge = (now - candidate.lastWanderedMs) * (candidate.renewedWithin7d ? PROJECT_BOOST : 1);
+    if (effAge > bestAge || effAge === bestAge && best !== null && candidate.id < best.id) {
+      best = candidate;
+      bestAge = effAge;
+    }
+  }
+  return best;
+}
+
 // src/browse/browse.ts
-import fs from "fs";
-import path4 from "path";
 function emptyBrowseState() {
   return { wander: { focusHistory: {}, focusCount: {}, last_wander_at: 0, refillCount: {}, sessionCount: {} } };
 }
 function browseStatePath(paths) {
-  return path4.join(paths.dataDir, "browse.json");
+  return path5.join(paths.dataDir, "browse.json");
 }
 function readJsonFile(file, fallback) {
   try {
@@ -670,9 +883,9 @@ function readJsonFile(file, fallback) {
   }
 }
 function loadInterests(paths) {
-  const userPath = path4.join(paths.settingsDir, "interests.json");
+  const userPath = path5.join(paths.settingsDir, "interests.json");
   if (fs.existsSync(userPath)) return readJsonFile(userPath, { interests: [], _schedule: {} });
-  return readJsonFile(path4.join(paths.configDir, "interests.json"), { interests: [], _schedule: {} });
+  return readJsonFile(path5.join(paths.configDir, "interests.json"), { interests: [], _schedule: {} });
 }
 function normalizeBrowseState(raw) {
   const out = emptyBrowseState();
@@ -739,7 +952,33 @@ function pickFocus(state, interests, now, pref) {
   pool.sort((a, b) => effAge(b) - effAge(a));
   return pool[0];
 }
-function adviseWander(guard, paths, policy, now = /* @__PURE__ */ new Date()) {
+function loadProjectPlan(guard, paths, now) {
+  try {
+    const loaded = loadProjectsState(guard, paths.dataDir);
+    if (!loaded.ok) return null;
+    const profile = loadProfile(guard, profileFilePath(paths.dataDir));
+    return projectCandidates(loaded.state, profile, now.getTime(), guard, paths.dataDir);
+  } catch {
+    return null;
+  }
+}
+function projectWanderAdvice(plan, now, maxSeeds) {
+  if (plan.daily.exhausted) return null;
+  const pick = chooseProject(plan.candidates, now);
+  if (!pick) return null;
+  const focus = pick.keywords[0];
+  if (!focus) return null;
+  return {
+    focus,
+    query: `${pick.keywords.join(" ")} \u6700\u65B0\u8FDB\u5C55`,
+    skipped: null,
+    candidates: [focus],
+    maxSeeds,
+    branch: "project",
+    projectId: pick.id
+  };
+}
+function adviseWander(guard, paths, policy, now = /* @__PURE__ */ new Date(), rng = Math.random) {
   const state = loadState(guard, paths);
   const interests = loadInterests(paths);
   const sched = resolveSchedule(interests, policy);
@@ -758,6 +997,7 @@ function adviseWander(guard, paths, policy, now = /* @__PURE__ */ new Date()) {
   if (now.getTime() - state.wander.last_wander_at < minGap) {
     return { focus: null, query: null, skipped: "min-interval", ...budget };
   }
+  const plan = loadProjectPlan(guard, paths, now);
   const pref = loadPreference(guard, preferenceFilePath(paths.dataDir));
   const pool = interests.interests ?? [];
   const candidates = [];
@@ -768,9 +1008,24 @@ function adviseWander(guard, paths, policy, now = /* @__PURE__ */ new Date()) {
     if (!picked) break;
     candidates.push(picked);
   }
-  if (candidates.length === 0) return { focus: null, query: null, skipped: "no-focus", ...budget };
+  if (candidates.length === 0) {
+    const backfill = plan ? projectWanderAdvice(plan, now.getTime(), sched.maxSeedsPerFocus) : null;
+    if (backfill) return backfill;
+    return { focus: null, query: null, skipped: "no-focus", ...budget };
+  }
+  if (plan && plan.candidates.length > 0 && !plan.daily.exhausted && rng() < PROJECT_PICK_P) {
+    const project = projectWanderAdvice(plan, now.getTime(), sched.maxSeedsPerFocus);
+    if (project) return project;
+  }
   const year = now.getFullYear();
-  return { focus: candidates[0], query: `${candidates[0]} ${year} \u6700\u65B0`, skipped: null, candidates, ...budget };
+  return {
+    focus: candidates[0],
+    query: `${candidates[0]} ${year} \u6700\u65B0`,
+    skipped: null,
+    candidates,
+    ...budget,
+    branch: "interest"
+  };
 }
 function completeWander(guard, paths, focus, now = Date.now(), opts = {}) {
   const state = loadState(guard, paths);
@@ -814,70 +1069,6 @@ function adviseRefillWander(guard, paths, policy, now = /* @__PURE__ */ new Date
 }
 function browseStatus(guard, paths) {
   return loadState(guard, paths);
-}
-
-// src/notify/notify.ts
-import path5 from "path";
-
-// src/core/ps.ts
-import { execFile } from "child_process";
-function runPowerShell(args, timeoutMs, signal) {
-  if (signal?.aborted) return Promise.resolve({ status: 1, stdout: "", stderr: "aborted" });
-  if (process.platform !== "win32") {
-    return Promise.resolve({ status: 1, stdout: "", stderr: `powershell unavailable on ${process.platform}` });
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (r) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      resolve(r);
-    };
-    const onAbort = () => {
-      try {
-        child.kill();
-      } catch {
-      }
-      done({ status: 1, stdout: "", stderr: "aborted" });
-    };
-    const child = execFile(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", ...args],
-      { timeout: timeoutMs, encoding: "utf8", windowsHide: true },
-      (err, stdout, stderr) => {
-        const code = err?.code;
-        const status = err ? typeof code === "number" ? code : 1 : 0;
-        done({ status, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-      }
-    );
-    child.on("error", () => {
-    });
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-function runPowerShellFile(script, args, timeoutMs, signal) {
-  return runPowerShell(["-File", script, ...args], timeoutMs, signal);
-}
-
-// src/notify/notify.ts
-async function runNotify(paths, args) {
-  const r = await runPowerShellFile(path5.join(paths.assetsDir, "notify.ps1"), args, 2e4);
-  return { status: r.status, out: `${r.stdout}${r.stderr}`.trim() };
-}
-async function ensureRegistered(paths) {
-  const check = await runNotify(paths, ["-Check"]);
-  if (/REGISTERED: yes/.test(check.out)) return true;
-  const reg = await runNotify(paths, ["-RegisterOnly"]);
-  return reg.status === 0;
-}
-async function sendNewMessageHint(paths) {
-  const r = await runNotify(paths, ["-Title", "Heartbeat", "-Message", "\u6709\u65B0\u6D88\u606F"]);
-  return r.status === 0 && /TOAST_SENT/.test(r.out);
-}
-async function sendWeeklyReadyHint(paths) {
-  const r = await runNotify(paths, ["-Title", "\u5FC3\u8DF3\u5468\u62A5", "-Message", "\u672C\u671F\u5468\u62A5\u5DF2\u751F\u6210"]);
-  return r.status === 0 && /TOAST_SENT/.test(r.out);
 }
 
 // src/weekly/report.ts
@@ -1030,6 +1221,11 @@ function renderTemplateReport(facts) {
 }
 
 export {
+  runPowerShell,
+  runPowerShellFile,
+  ensureRegistered,
+  sendNewMessageHint,
+  sendWeeklyReadyHint,
   seedsFilePath,
   loadPool,
   activeSeeds,
@@ -1040,6 +1236,8 @@ export {
   archiveSeedById,
   restoreSeed,
   deleteSeed,
+  preferenceFilePath,
+  recordDelivery,
   LEDGER_HEADER,
   LEDGER_DONE_HEADER,
   CORRECTIONS_HEADER,
@@ -1054,20 +1252,15 @@ export {
   appendEntry,
   appendArchiveLines,
   markDone,
+  recentDone,
+  ledgerDoneStampMs,
   scanPending,
   pendingOlderThan,
-  runPowerShell,
-  runPowerShellFile,
-  preferenceFilePath,
-  recordDelivery,
   loadInterests,
   adviseWander,
   completeWander,
   adviseRefillWander,
   browseStatus,
-  ensureRegistered,
-  sendNewMessageHint,
-  sendWeeklyReadyHint,
   weeklyDirPath,
   weeklyDue,
   ensureWeeklyAnchor,
@@ -1078,4 +1271,4 @@ export {
   buildWeeklyPrompt,
   renderTemplateReport
 };
-//# sourceMappingURL=chunk-MHRAPKES.js.map
+//# sourceMappingURL=chunk-7Y2ND6WQ.js.map

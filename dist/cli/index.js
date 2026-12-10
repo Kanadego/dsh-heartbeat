@@ -3,7 +3,7 @@ import {
   collectMigrationEntries,
   decryptContainer,
   encryptContainer
-} from "../chunk-AJ5JAQVB.js";
+} from "../chunk-P6LCGLZS.js";
 import {
   BUNDLED_PRESET_ID,
   EXCERPT_HEADER,
@@ -16,7 +16,10 @@ import {
   presetStatus,
   readExcerpts,
   removeExcerpt
-} from "../chunk-L54R23O2.js";
+} from "../chunk-5TDLWTN6.js";
+import {
+  openPath
+} from "../chunk-OCBE2AKW.js";
 import {
   CORRECTIONS_DONE_HEADER,
   CORRECTIONS_HEADER,
@@ -47,24 +50,21 @@ import {
   sendNewMessageHint,
   surfaceSeed,
   weeklyDirPath
-} from "../chunk-MHRAPKES.js";
+} from "../chunk-7Y2ND6WQ.js";
 import {
-  openPath
-} from "../chunk-OCBE2AKW.js";
-import {
-  appendAuditLine,
-  loadPolicy,
-  localDayKey,
-  pruneAuditFile
-} from "../chunk-CRRN6UD3.js";
+  localDayKey
+} from "../chunk-35V676PI.js";
 import {
   SNAPSHOT_ARCHIVE_NAME_RE,
+  appendAuditLine,
+  loadPolicy,
   loadProfile,
   profileFilePath,
+  pruneAuditFile,
   rebuildProfile,
   verifyProfile,
   wipeProfile
-} from "../chunk-ERRPMYKB.js";
+} from "../chunk-YAQRQ2AE.js";
 import {
   containerKind,
   dshHomeDir,
@@ -73,7 +73,7 @@ import {
   upgradeVaultTree,
   vaultKeyPath,
   writeText
-} from "../chunk-GOLMRQRW.js";
+} from "../chunk-NIZMKK7U.js";
 import {
   atomicWriteFileSync,
   shredFileSync
@@ -131,9 +131,24 @@ var BURN_LIST = [
   // (profile.json.before-restore-<ts>) — a full copy of the pre-restore
   // memory, so it burns with the rest (same reasoning as .bak-migrate above).
   { match: /^profile\.json\.before-restore-\d{14}(-\d+)?$/, note: "\u753B\u50CF\u6062\u590D\u524D\u5907\u4EFD\uFF08profile restore \u4EA7\u7269\uFF09" },
+  // v2.5.0 (DESIGN-NEXT §7 / §9-F26): profile restore backs the in-flight
+  // project projection up the same way (store.ts restoreAt, next to the
+  // profile.json copy above) — projects-state.json.before-restore-<ts>[-N].
+  // It is the SAME project memory as the live projection: project ids,
+  // renewal times and closed-record markers, only older and unencrypted
+  // relative to the live row. A burn that left it behind left "which projects
+  // the user was working on" readable on disk, so the privacy wipe had a hole.
+  // The regex is anchored on the prefix (not a prefix target) because the
+  // canonical projects-state.json must stay matched by its own row only.
+  { match: /^projects-state\.json\.before-restore-\d{14}(-\d+)?$/, note: "\u9879\u76EE\u72B6\u6001\u6062\u590D\u524D\u5907\u4EFD\uFF08profile restore \u4EA7\u7269\uFF1B\u542B\u9879\u76EE ID \u4E0E\u7EED\u671F\u65F6\u95F4\uFF09" },
   { file: "cursors.json", note: "\u89C2\u5BDF\u6E38\u6807\uFF08\u4F1A\u8BDD\u4E8B\u4EF6\u4F4D\u70B9\uFF09" },
   { file: "seed_report.jsonl", note: "\u6295\u9012\u62A5\u8D26\u65E5\u5FD7\uFF08\u52A0\u5BC6\uFF09" },
   { file: "preference.json", note: "\u8BDD\u9898\u504F\u597D\u7EDF\u8BA1" },
+  // v2.5.0 (DESIGN-NEXT §7 / §9-F26): the in-flight project projection carries
+  // project ids and renewal times — it is memory even though it holds no prose,
+  // and a burn that left it behind would leave "what the user was working on"
+  // readable. H-19 pairs it with MIGRATE_FILES (migrate.ts) — add both or red.
+  { file: "projects-state.json", note: "\u8FDB\u884C\u4E2D\u9879\u76EE\u72B6\u6001\u6295\u5F71\uFF08\u52A0\u5BC6\uFF1B\u542B\u9879\u76EE ID \u4E0E\u7EED\u671F\u65F6\u95F4\uFF09" },
   { dir: "weekly", note: "\u5468\u62A5\uFF08\u753B\u50CF\u4E0E\u7D20\u6750\u6563\u6587\uFF09" },
   { dir: "tmp", note: "\u89E3\u9501\u4E34\u65F6\u6587\u4EF6\uFF08\u5D29\u6E83\u6B8B\u7559\u7684\u89E3\u5BC6\u660E\u6587\u662F\u6700\u8BE5\u70E7\u7684\u4E1C\u897F\uFF09" },
   { dir: "logs", note: "\u5BA1\u8BA1\u4E0E\u51B3\u7B56\u65E5\u5FD7" },
@@ -716,7 +731,7 @@ async function verbProfile(c) {
       return 0;
     }
     case "snapshot": {
-      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-J6LKNY57.js");
+      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-OWKEIM4R.js");
       const { needed, lines } = snapshotDue(guard, paths.dataDir);
       console.log(`journal ${lines} \u6761\uFF08\u9608\u503C ${SNAPSHOT_THRESHOLD}\uFF09`);
       if (!needed && !rest.includes("--force")) {
@@ -733,8 +748,8 @@ async function verbProfile(c) {
       return 0;
     }
     case "snapshots": {
-      const { listSnapshots, readSnapshotFile } = await import("../store-HM6ZMFKS.js");
-      const { resolveRetentionDays } = await import("../snapshot-J6LKNY57.js");
+      const { listSnapshots, readSnapshotFile } = await import("../store-Z66HOVIB.js");
+      const { resolveRetentionDays } = await import("../snapshot-OWKEIM4R.js");
       const days = Number(flag(rest, "--days")) || resolveRetentionDays(guard, paths.dataDir);
       if (!(days > 0)) {
         console.error("--days must be a positive number");
@@ -755,7 +770,7 @@ async function verbProfile(c) {
       return 0;
     }
     case "restore": {
-      const { restoreAt } = await import("../store-HM6ZMFKS.js");
+      const { restoreAt } = await import("../store-Z66HOVIB.js");
       const at = flag(rest, "--at");
       if (!at) {
         console.error("usage: profile restore --at <ISO> [--dry-run]");
@@ -803,7 +818,7 @@ async function verbProfile(c) {
         console.error("usage: profile log --id <entryId>");
         return 1;
       }
-      const { readJournalTexts } = await import("../store-HM6ZMFKS.js");
+      const { readJournalTexts } = await import("../store-Z66HOVIB.js");
       const touches = [];
       let prevContent = null;
       let prevValidTo = void 0;
@@ -945,7 +960,7 @@ async function verbSessions(c) {
   const root = path2.join(dshHomeDir(), "sessions");
   let found = 0;
   if (fs2.existsSync(root)) {
-    const { homeSessionId } = await import("../orchestrator-4PJD7QYO.js");
+    const { homeSessionId } = await import("../orchestrator-MXSDH26A.js");
     const own = homeSessionId(guard, paths);
     for (const slug of fs2.readdirSync(root)) {
       for (const id of fs2.readdirSync(path2.join(root, slug))) {
@@ -964,7 +979,7 @@ async function verbBind(c) {
   switch (sub) {
     case "list": {
       const data = loadBindings(guard, paths.settingsDir);
-      const { homeSessionId } = await import("../orchestrator-4PJD7QYO.js");
+      const { homeSessionId } = await import("../orchestrator-MXSDH26A.js");
       const own = homeSessionId(guard, paths);
       if (own) console.log(`\u5FC3\u8DF3\u6B63\u8EAB: ${own}\uFF08\u51B3\u7B56\u8F6E\u6B21\u53D1\u751F\u5730\uFF1Bbind remove \u5B83 = \u91CD\u7F6E\u6B63\u8EAB\uFF09`);
       for (const b of data.bindings) {
@@ -992,7 +1007,7 @@ async function verbBind(c) {
         return 1;
       }
       console.log(removeBinding(guard, paths.settingsDir, id) ? `UNBOUND ${id}` : "NOT_FOUND");
-      const { resetHomeSession } = await import("../orchestrator-4PJD7QYO.js");
+      const { resetHomeSession } = await import("../orchestrator-MXSDH26A.js");
       if (resetHomeSession(guard, paths, id)) {
         console.log("\u6CE8\u610F\uFF1A\u8FD9\u662F\u5FC3\u8DF3\u6B63\u8EAB\u4F1A\u8BDD\u3002\u5DF2\u91CD\u7F6E\u2014\u2014\u4E0B\u6B21\u5FC3\u8DF3\u5C06\u521B\u5EFA\u65B0\u7684\u6B63\u8EAB\u4F1A\u8BDD\uFF08\u65E7\u4F1A\u8BDD\u4E0D\u518D\u6709\u5FC3\u8DF3\uFF09");
       }
@@ -1066,7 +1081,7 @@ async function verbVault(c) {
 async function verbFocus(c) {
   const { sub, rest, decisionLog } = c;
   const { readFocusState, writeFocusState, clearFocusState } = await import("../focus-store-XGTPIVF6.js");
-  const { formatFocusClock } = await import("../orchestrator-4PJD7QYO.js");
+  const { formatFocusClock } = await import("../orchestrator-MXSDH26A.js");
   const audit = (entry) => {
     try {
       appendAuditLine(decisionLog, entry);
@@ -1109,7 +1124,7 @@ async function verbBili(c) {
     openImageProduction,
     renderQrPngProduction,
     saveBiliSession
-  } = await import("../bili-login-KDDU63Z2.js");
+  } = await import("../bili-login-ORAB7YK7.js");
   const outcome = await runBiliLogin({
     fetchImpl: fetch,
     renderQrPng: renderQrPngProduction,

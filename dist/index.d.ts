@@ -282,6 +282,8 @@ declare const Config: z<Schemastery.ObjectS<NoInfer<{
     notepadTool: z<boolean, boolean, "defined">;
     /** v2.0.0 摘抄本工具：留句子和小事的地方（默认开）。 */
     excerptTool: z<boolean, boolean, "defined">;
+    /** v2.5.0 项目状态工具：陪伴会话的 list/close/wake（默认开）。 */
+    projectsTool: z<boolean, boolean, "defined">;
     /** v1.8.0 引擎室追加工具：逗号分隔的全局工具名，存在才加入白名单（bili 压缩工具自动探测，无需手填）。 */
     extraTools: z<string, string, "defined">;
     /**
@@ -332,6 +334,8 @@ declare const Config: z<Schemastery.ObjectS<NoInfer<{
     notepadTool: z<boolean, boolean, "defined">;
     /** v2.0.0 摘抄本工具：留句子和小事的地方（默认开）。 */
     excerptTool: z<boolean, boolean, "defined">;
+    /** v2.5.0 项目状态工具：陪伴会话的 list/close/wake（默认开）。 */
+    projectsTool: z<boolean, boolean, "defined">;
     /** v1.8.0 引擎室追加工具：逗号分隔的全局工具名，存在才加入白名单（bili 压缩工具自动探测，无需手填）。 */
     extraTools: z<string, string, "defined">;
     /**
@@ -357,6 +361,7 @@ interface HeartbeatConfig {
     seedReportTool?: boolean;
     notepadTool?: boolean;
     excerptTool?: boolean;
+    projectsTool?: boolean;
     extraTools?: string;
     /** v2.2.1-native.1: vision engine ('' = vision.json → built-in auto). */
     visionEngine?: string;

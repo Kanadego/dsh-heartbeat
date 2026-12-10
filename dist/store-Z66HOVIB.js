@@ -1,45 +1,59 @@
 import {
   ARCHIVE_PREFIX,
+  RESTORE_MARKER_FILE,
   SNAPSHOT_ARCHIVE_NAME_RE,
   SNAPSHOT_ARCHIVE_PREFIX,
   SNAPSHOT_FILE,
+  appendJournalLine,
   applyOpsToDoc,
+  authoritativeProjectsState,
   journalFilePath,
   listSnapshots,
   loadProfile,
   persistWithJournal,
   profileFilePath,
   readJournalTexts,
+  readRestoreMarker,
   readSnapshotFile,
   rebuildProfile,
   replayJournal,
   restoreAt,
+  restoreInEffect,
   runDeterministicAging,
   snapshotFilePath,
+  syncProjectsState,
+  tryProfileWriteLock,
   verifyProfile,
   wipeProfile
-} from "./chunk-ERRPMYKB.js";
-import "./chunk-GOLMRQRW.js";
+} from "./chunk-YAQRQ2AE.js";
+import "./chunk-NIZMKK7U.js";
 import "./chunk-66IUDHCY.js";
 export {
   ARCHIVE_PREFIX,
+  RESTORE_MARKER_FILE,
   SNAPSHOT_ARCHIVE_NAME_RE,
   SNAPSHOT_ARCHIVE_PREFIX,
   SNAPSHOT_FILE,
+  appendJournalLine,
   applyOpsToDoc,
+  authoritativeProjectsState,
   journalFilePath,
   listSnapshots,
   loadProfile,
   persistWithJournal,
   profileFilePath,
   readJournalTexts,
+  readRestoreMarker,
   readSnapshotFile,
   rebuildProfile,
   replayJournal,
   restoreAt,
+  restoreInEffect,
   runDeterministicAging,
   snapshotFilePath,
+  syncProjectsState,
+  tryProfileWriteLock,
   verifyProfile,
   wipeProfile
 };
-//# sourceMappingURL=store-HM6ZMFKS.js.map
+//# sourceMappingURL=store-Z66HOVIB.js.map

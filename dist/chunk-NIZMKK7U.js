@@ -246,6 +246,13 @@ function workspace() {
   if (!resolved) throw new Error("workspace not initialized: call initWorkspace() first");
   return resolved;
 }
+function ensureTmpDir() {
+  const dir = workspace().tmpDir;
+  try {
+    fs2.mkdirSync(dir, { recursive: true });
+  } catch {
+  }
+}
 
 // src/core/file-lock.ts
 import fs3 from "fs";
@@ -402,6 +409,11 @@ function tmpPlainName(target) {
 function tmpEncName(target) {
   return path4.join(workspace().tmpDir, `.${path4.basename(target)}.${randomUUID().slice(0, 8)}.enc`);
 }
+function ensureTmpDir2(fsImpl = fs5) {
+  const dir = workspace().tmpDir;
+  if (fs5.existsSync(dir)) return;
+  fsImpl.mkdirSync(dir, { recursive: true });
+}
 function runVault(guard, args) {
   if (!dpapiAvailable()) {
     throw new Error(
@@ -538,6 +550,7 @@ function masterKey(guard) {
   if (cachedMasterKey) return cachedMasterKey;
   sweepVaultScratch();
   const file = guard.assert(vaultKeyPath());
+  ensureTmpDir2();
   if (fs5.existsSync(file)) {
     cachedMasterKey = decodeKeyFile(guard, file);
     return cachedMasterKey;
@@ -586,6 +599,7 @@ function readContainer(guard, file) {
   const kind = containerKind(file);
   if (kind === "v2") return decryptBlob(masterKey(guard), fs5.readFileSync(file));
   if (kind === "v1") {
+    ensureTmpDir2();
     const tmp = tmpPlainName(file);
     try {
       legacyUnprotect(guard, file, tmp);
@@ -596,15 +610,28 @@ function readContainer(guard, file) {
   }
   return fs5.readFileSync(file);
 }
-function writeContainer(guard, file, data) {
+function writeContainer(guard, file, data, fsImpl = fs5) {
   const f = guard.assert(file);
-  fs5.mkdirSync(path4.dirname(f), { recursive: true });
+  fsImpl.mkdirSync(path4.dirname(f), { recursive: true });
+  ensureTmpDir2(fsImpl);
   const enc = tmpEncName(f);
+  let fd = null;
   try {
-    fs5.writeFileSync(enc, encryptBlob(masterKey(guard), data));
-    fs5.renameSync(enc, f);
+    const bytes = encryptBlob(masterKey(guard), data);
+    fd = fsImpl.openSync(enc, "w");
+    fsImpl.writeFileSync(fd, bytes);
+    fsImpl.fsyncSync(fd);
+    fsImpl.closeSync(fd);
+    fd = null;
+    fsImpl.renameSync(enc, f);
   } finally {
-    fs5.rmSync(enc, { force: true });
+    if (fd !== null) {
+      try {
+        fsImpl.closeSync(fd);
+      } catch {
+      }
+    }
+    fsImpl.rmSync(enc, { force: true });
   }
 }
 function loadJson(guard, file) {
@@ -619,8 +646,8 @@ function loadJson(guard, file) {
   }
   return JSON.parse(readContainer(guard, f).toString("utf8"));
 }
-function saveJson(guard, file, value) {
-  writeContainer(guard, file, Buffer.from(JSON.stringify(value, null, 2), "utf8"));
+function saveJson(guard, file, value, fsImpl = fs5) {
+  writeContainer(guard, file, Buffer.from(JSON.stringify(value, null, 2), "utf8"), fsImpl);
 }
 function readText(guard, file, fallback = "") {
   const f = guard.assert(file);
@@ -630,14 +657,26 @@ function readText(guard, file, fallback = "") {
     return fallback;
   }
 }
-function writeText(guard, file, content) {
+function writeText(guard, file, content, fsImpl = fs5) {
   const f = guard.assert(file);
-  fs5.mkdirSync(path4.dirname(f), { recursive: true });
+  fsImpl.mkdirSync(path4.dirname(f), { recursive: true });
+  ensureTmpDir2(fsImpl);
   const tmp = tmpPlainName(f);
+  let fd = null;
   try {
-    fs5.writeFileSync(tmp, content, "utf8");
-    fs5.renameSync(tmp, f);
+    fd = fsImpl.openSync(tmp, "w");
+    fsImpl.writeFileSync(fd, content, "utf8");
+    fsImpl.fsyncSync(fd);
+    fsImpl.closeSync(fd);
+    fd = null;
+    fsImpl.renameSync(tmp, f);
   } finally {
+    if (fd !== null) {
+      try {
+        fsImpl.closeSync(fd);
+      } catch {
+      }
+    }
     burnFileSync(tmp);
   }
 }
@@ -657,6 +696,7 @@ function decryptFile(guard, inFile, outFile) {
   const inPath = guard.assert(inFile);
   const outPath = guard.assert(outFile);
   fs5.mkdirSync(path4.dirname(outPath), { recursive: true });
+  ensureTmpDir2();
   const data = readContainer(guard, inPath);
   const tmp = tmpPlainName(outPath);
   try {
@@ -703,6 +743,7 @@ export {
   dshHomeDir,
   initWorkspace,
   workspace,
+  ensureTmpDir,
   FileLockTimeoutError,
   withFileLock,
   tryWithFileLock,
@@ -721,4 +762,4 @@ export {
   upgradeVaultTree,
   upgradeOneLegacyVaultFile
 };
-//# sourceMappingURL=chunk-GOLMRQRW.js.map
+//# sourceMappingURL=chunk-NIZMKK7U.js.map

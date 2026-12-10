@@ -1,7 +1,7 @@
 import {
   readText,
   writeText
-} from "./chunk-GOLMRQRW.js";
+} from "./chunk-NIZMKK7U.js";
 
 // src/core/path-guard.ts
 import fs from "fs";
@@ -259,4 +259,4 @@ export {
   describeInstall,
   presetStatus
 };
-//# sourceMappingURL=chunk-L54R23O2.js.map
+//# sourceMappingURL=chunk-5TDLWTN6.js.map

@@ -2,7 +2,7 @@ import {
   loadEncryptedText,
   saveEncryptedText,
   tryWithFileLock
-} from "./chunk-GOLMRQRW.js";
+} from "./chunk-NIZMKK7U.js";
 
 // src/profile/inbox.ts
 import fs from "fs";
@@ -140,4 +140,4 @@ export {
   inboxHealthCheck,
   inboxFileExists
 };
-//# sourceMappingURL=chunk-IPTNSXOY.js.map
+//# sourceMappingURL=chunk-2PAD7BXK.js.map

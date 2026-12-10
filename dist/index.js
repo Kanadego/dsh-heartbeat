@@ -1,12 +1,34 @@
 import {
+  bilibiliSessionFilePath,
+  createBiliLoginService,
+  saveBiliSession
+} from "./chunk-MTS77UQ3.js";
+import {
+  EXCERPT_HEADER,
+  appendExcerpt,
+  createPathGuard,
+  describeInstall,
+  excerptFilePath,
+  installBundledPreset,
+  readExcerpts,
+  recentExcerpts,
+  removeExcerpt,
+  userPresetRoot
+} from "./chunk-5TDLWTN6.js";
+import {
+  openPath
+} from "./chunk-OCBE2AKW.js";
+import {
   StatusReader,
   applyHeartbeatInterval,
   buildDigest,
   buildSeedReportTool,
   checkDeliverySession,
   clearNote,
+  commitOps,
   createProfileTools,
   detachEngineRoomPersonTools,
+  executeToolRegistration,
   formatFocusClock,
   getFocusUntil,
   getLastBeat,
@@ -21,6 +43,7 @@ import {
   readNotepad,
   readSentState,
   readStatus,
+  registerPersonToolsFallback,
   reportFilePath,
   resetHomeSession,
   resumeFocus,
@@ -28,24 +51,12 @@ import {
   sessionEvents,
   startOrchestrator,
   writeNote
-} from "./chunk-RPWQZYNW.js";
+} from "./chunk-LIOHQEJD.js";
 import {
-  bilibiliSessionFilePath,
-  createBiliLoginService,
-  saveBiliSession
-} from "./chunk-MMI6OBEC.js";
-import {
-  EXCERPT_HEADER,
-  appendExcerpt,
-  createPathGuard,
-  describeInstall,
-  excerptFilePath,
-  installBundledPreset,
-  readExcerpts,
-  recentExcerpts,
-  removeExcerpt,
-  userPresetRoot
-} from "./chunk-L54R23O2.js";
+  clearFocusState,
+  readFocusState,
+  writeFocusState
+} from "./chunk-4OQXAHU5.js";
 import {
   CORRECTIONS_DONE_HEADER,
   CORRECTIONS_HEADER,
@@ -72,37 +83,36 @@ import {
   scanPending,
   seedBookFile,
   seedsFilePath
-} from "./chunk-MHRAPKES.js";
-import {
-  openPath
-} from "./chunk-OCBE2AKW.js";
+} from "./chunk-7Y2ND6WQ.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
   setRuntime
 } from "./chunk-5CVAW5AS.js";
+import "./chunk-2PAD7BXK.js";
 import {
   addBinding,
   loadBindings,
   removeBinding
 } from "./chunk-77UYDI2A.js";
 import {
-  clearFocusState,
-  readFocusState,
-  writeFocusState
-} from "./chunk-4OQXAHU5.js";
-import "./chunk-IPTNSXOY.js";
+  localDayKey
+} from "./chunk-35V676PI.js";
 import {
+  PARTITIONS,
+  activeUntilOf,
   appendAuditLine,
   deepMerge,
+  findProject,
+  isClosed,
   loadPolicy,
-  localDayKey,
-  updateUserPolicy
-} from "./chunk-CRRN6UD3.js";
-import {
   loadProfile,
-  profileFilePath
-} from "./chunk-ERRPMYKB.js";
+  loadProjectsState,
+  profileFilePath,
+  resolveProjectsTtlDays,
+  statusOf,
+  updateUserPolicy
+} from "./chunk-YAQRQ2AE.js";
 import {
   dshHomeDir,
   initWorkspace,
@@ -111,7 +121,7 @@ import {
   saveJson,
   withFileLock,
   writeText
-} from "./chunk-GOLMRQRW.js";
+} from "./chunk-NIZMKK7U.js";
 import {
   atomicWriteFileSync,
   atomicWriteJsonSync
@@ -265,20 +275,20 @@ function parseWindow(w) {
   return { ok: true, window: { id: typeof id === "string" && id ? id : `${start}-${end}`, start, end } };
 }
 function setWanderWindows(guard, paths, rawWindows) {
-  const fail = (reason) => ({ ok: false, reason, doc: readEffective(paths) });
-  if (!Array.isArray(rawWindows)) return fail("windows-must-be-array");
-  if (rawWindows.length === 0) return fail("at-least-one-window");
-  if (rawWindows.length > MAX_WINDOWS) return fail(`cap (${MAX_WINDOWS})`);
+  const fail2 = (reason) => ({ ok: false, reason, doc: readEffective(paths) });
+  if (!Array.isArray(rawWindows)) return fail2("windows-must-be-array");
+  if (rawWindows.length === 0) return fail2("at-least-one-window");
+  if (rawWindows.length > MAX_WINDOWS) return fail2(`cap (${MAX_WINDOWS})`);
   const windows = [];
   for (const raw of rawWindows) {
     const parsed = parseWindow(raw);
-    if (!parsed.ok) return fail(parsed.reason);
+    if (!parsed.ok) return fail2(parsed.reason);
     windows.push(parsed.window);
   }
   const sorted = [...windows].sort((a, b) => a.start.localeCompare(b.start));
   for (let i = 1; i < sorted.length; i += 1) {
     if (sorted[i].start < sorted[i - 1].end) {
-      return fail(`windows overlap: ${sorted[i - 1].id} / ${sorted[i].id}`);
+      return fail2(`windows overlap: ${sorted[i - 1].id} / ${sorted[i].id}`);
     }
   }
   const doc = ensureUserLayer(guard, paths);
@@ -845,7 +855,7 @@ function buildEndpoints(deps, isLive) {
         return err("bad-request", "config.set needs a patch object");
       }
       const keys = Object.keys(patch).filter(
-        (k) => ["intervalMin", "maxDailySend", "timeInjectMin", "statusbar", "idleMode", "tokenSaver", "visionEngine", "concludeSilentTurn", "psyEnabled", "quietStart", "quietEnd"].includes(k)
+        (k) => ["intervalMin", "maxDailySend", "timeInjectMin", "statusbar", "idleMode", "tokenSaver", "visionEngine", "concludeSilentTurn", "psyEnabled", "quietStart", "quietEnd", "projectsTtlDays"].includes(k)
       );
       if (keys.length === 0) return err("bad-request", "config.set has no recognized field");
       try {
@@ -855,6 +865,93 @@ function buildEndpoints(deps, isLive) {
       }
       appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), { event: "ui_config_set", keys });
       return ok(deps.ui.get());
+    },
+    // ── 项目视图三端点（批次5，DESIGN-NEXT §8）───────────────────────────
+    // 只读 list 携带画像 content，close/wake 是写操作 —— 都不进 GATE_SAFE，
+    // 必须走 /api 门禁（与 profile.* 同一待遇）。
+    "projects.list"(p) {
+      const includeClosed = p.includeClosed === true;
+      const rawLimit = p.limit === void 0 ? 20 : Number(p.limit);
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+        return err("bad-request", "limit \u5FC5\u987B\u662F 1-50 \u7684\u6574\u6570\uFF08\u7F3A\u7701 20\uFF09");
+      }
+      const now = Date.now();
+      const proj = loadProjectsState(guard, paths.dataDir);
+      const doc = loadProfile(guard, profileFilePath(paths.dataDir));
+      const entryById = new Map(doc.partitions.projects.entries.map((e) => [e.id, e]));
+      const rows = proj.state.projects.filter((pr) => includeClosed || !isClosed(pr)).map((pr) => {
+        const entry = entryById.get(pr.id);
+        const until = activeUntilOf(pr, guard, paths.dataDir);
+        return {
+          id: pr.id,
+          status: statusOf(pr, now, guard, paths.dataDir),
+          topic: entry?.topic ?? null,
+          subTopic: entry?.subTopic ?? null,
+          content: entry?.content ?? null,
+          closedAt: pr.closedAt,
+          closedBy: pr.closedBy,
+          // 无任何来源 → activeUntilOf=0：用 null 表达「从未活跃」，不是 1970。
+          activeUntil: until === 0 ? null : new Date(until).toISOString()
+        };
+      });
+      const counts = { active: 0, dormant: 0, closed: 0 };
+      for (const pr of proj.state.projects) counts[statusOf(pr, now, guard, paths.dataDir)] += 1;
+      return ok({ projects: rows.slice(0, rawLimit), total: rows.length, counts });
+    },
+    "projects.close"(p) {
+      const id = typeof p.id === "string" ? p.id.trim() : "";
+      if (!id) return err("bad-request", "projects.close \u9700\u8981\u9879\u76EE id");
+      const doc = loadProfile(guard, profileFilePath(paths.dataDir));
+      const entry = doc.partitions.projects.entries.find((e) => e.id === id && e.validTo === null);
+      if (!entry) return err("not-found", `\u753B\u50CF projects \u5206\u533A\u6CA1\u6709\u8FD9\u4E2A\u6709\u6548\u6761\u76EE\uFF1A${id}`);
+      const target = findProject(loadProjectsState(guard, paths.dataDir).state, id);
+      if (!target) return err("not-found", `\u9879\u76EE\u72B6\u6001\u91CC\u6CA1\u6709\u8FD9\u4E2A\u8FDB\u884C\u4E2D\u7684\u9879\u76EE\uFF1A${id}`);
+      if (isClosed(target)) {
+        return ok({ id, status: "closed", closedAt: target.closedAt, closedBy: target.closedBy, already: true });
+      }
+      const at = (/* @__PURE__ */ new Date()).toISOString();
+      commitOps(guard, paths.dataDir, [], {
+        runId: "rpc",
+        policy,
+        now: Date.now(),
+        projectEvents: [{ type: "close", id, at, by: "rpc" }]
+      });
+      appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), { event: "project_close", runId: "rpc", id, by: "rpc" });
+      return ok({ id, status: "closed", closedAt: at, closedBy: "rpc" });
+    },
+    "projects.wake"(p) {
+      const id = typeof p.id === "string" ? p.id.trim() : "";
+      if (!id) return err("bad-request", "projects.wake \u9700\u8981\u9879\u76EE id");
+      const doc = loadProfile(guard, profileFilePath(paths.dataDir));
+      const entry = doc.partitions.projects.entries.find((e) => e.id === id && e.validTo === null);
+      if (!entry) return err("not-found", `\u753B\u50CF projects \u5206\u533A\u6CA1\u6709\u8FD9\u4E2A\u6709\u6548\u6761\u76EE\uFF1A${id}`);
+      const target = findProject(loadProjectsState(guard, paths.dataDir).state, id);
+      if (!target) return err("not-found", `\u9879\u76EE\u72B6\u6001\u91CC\u6CA1\u6709\u8FD9\u4E2A\u9879\u76EE\uFF1A${id}`);
+      const now = Date.now();
+      if (isClosed(target)) {
+        const at2 = new Date(now).toISOString();
+        commitOps(guard, paths.dataDir, [], {
+          runId: "rpc",
+          policy,
+          now,
+          projectEvents: [{ type: "wake", id, at: at2 }]
+        });
+        appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), { event: "project_wake", runId: "rpc", id, by: "rpc" });
+        const after = findProject(loadProjectsState(guard, paths.dataDir).state, id);
+        return ok({ id, status: after ? statusOf(after, now, guard, paths.dataDir) : "active", changed: true });
+      }
+      if (statusOf(target, now, guard, paths.dataDir) === "active") {
+        return ok({ id, status: "active", changed: false });
+      }
+      const at = new Date(now).toISOString();
+      commitOps(guard, paths.dataDir, [], {
+        runId: "rpc",
+        policy,
+        now,
+        projectEvents: [{ type: "touch", id, touches: [{ source: "hand", at, ref: "panel" }] }]
+      });
+      appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), { event: "project_refresh", runId: "rpc", id, by: "rpc" });
+      return ok({ id, status: "active", changed: true });
     },
     "profile.digest"() {
       const d = buildDigest(guard, paths, policy, {});
@@ -950,7 +1047,7 @@ function buildEndpoints(deps, isLive) {
     async "migrate.export"(p) {
       const passphrase = String(p.passphrase ?? "");
       if (!passphrase) return err("bad-request", "\u9700\u8981\u8BBE\u7F6E\u53E3\u4EE4");
-      const { collectMigrationEntries, encryptContainer } = await import("./migrate-25F53XIC.js");
+      const { collectMigrationEntries, encryptContainer } = await import("./migrate-E2AHEXT4.js");
       const { entries } = collectMigrationEntries(guard, paths);
       if (entries.length === 0) return err("bad-request", "\u6CA1\u6709\u53EF\u6253\u5305\u7684\u8BB0\u5FC6\u6587\u4EF6\uFF08data/ \u662F\u7A7A\u7684\uFF09");
       const out = path4.join(paths.exportsDir, `heartbeat-memory-${localDayKey()}.hbmig`);
@@ -962,7 +1059,7 @@ function buildEndpoints(deps, isLive) {
       const passphrase = String(p.passphrase ?? "");
       const file = String(p.file ?? "");
       if (!passphrase || !file) return err("bad-request", "\u9700\u8981\u5BB9\u5668\u8DEF\u5F84\u4E0E\u53E3\u4EE4");
-      const { decryptContainer, applyMigrationEntries } = await import("./migrate-25F53XIC.js");
+      const { decryptContainer, applyMigrationEntries } = await import("./migrate-E2AHEXT4.js");
       let text;
       try {
         text = fs4.readFileSync(file, "utf8");
@@ -1120,7 +1217,7 @@ function clean(v) {
 function fmtEntry(e) {
   return `#${e.id} [${e.status}] ${e.date} ${e.text}`;
 }
-function buildBookTool(guard, file, labels, audit) {
+function buildBookTool(guard, file, labels, audit2) {
   return {
     name: labels.name,
     description: labels.description,
@@ -1164,7 +1261,7 @@ function buildBookTool(guard, file, labels, audit) {
       if (action === "done") {
         const key = clean(a.key);
         if (!key) return { ok: false, message: `done \u9700\u8981 key\uFF08#id \u6216\u6587\u672C\u5B50\u4E32\uFF09` };
-        const e = markDone(guard, file, key, Date.now(), void 0, void 0, audit);
+        const e = markDone(guard, file, key, Date.now(), void 0, void 0, audit2);
         if (!e) return { ok: false, message: `\u6CA1\u6709\u627E\u5230\u5339\u914D\u300C${key}\u300D\u7684${labels.listNoun}\uFF08\u5148\u7528 list \u67E5\uFF09` };
         return { ok: true, message: `${labels.doneVerb} ${fmtEntry(e)}` };
       }
@@ -1205,11 +1302,11 @@ var CORRECTIONS_LABELS = {
   textHint: "action=add \u65F6\u5FC5\u586B\uFF1A\u7528\u6237\u7EA0\u6B63\u4E86\u4EC0\u4E48\uFF08\u4E00\u53E5\u8BDD\uFF09",
   keyHint: "action=done \u65F6\u5FC5\u586B\uFF1A#id \u6216\u7EA0\u6B63\u6587\u672C\u7684\u552F\u4E00\u5B50\u4E32"
 };
-function buildLedgerTool(guard, file, audit) {
-  return buildBookTool(guard, file, LEDGER_LABELS, audit);
+function buildLedgerTool(guard, file, audit2) {
+  return buildBookTool(guard, file, LEDGER_LABELS, audit2);
 }
-function buildCorrectionsTool(guard, file, audit) {
-  return buildBookTool(guard, file, CORRECTIONS_LABELS, audit);
+function buildCorrectionsTool(guard, file, audit2) {
+  return buildBookTool(guard, file, CORRECTIONS_LABELS, audit2);
 }
 
 // src/ledger/archive.ts
@@ -1263,7 +1360,7 @@ function backupPathFor(guard, file, now) {
   for (let i = 1; fs5.existsSync(guard.assert(out)); i += 1) out = `${base}-${i}`;
   return out;
 }
-function migrateBookDone(guard, spec, settingsDir, audit, now = Date.now()) {
+function migrateBookDone(guard, spec, settingsDir, audit2, now = Date.now()) {
   return withFileLock(spec.mainFile, () => {
     const state = readState(guard, settingsDir);
     if (state[spec.marker] === true) return { skipped: true, count: 0, backup: null };
@@ -1287,12 +1384,12 @@ function migrateBookDone(guard, spec, settingsDir, audit, now = Date.now()) {
     }
     state[spec.marker] = true;
     writeState(guard, settingsDir, state);
-    audit({ event: `${spec.label}_done_migrated`, count: appended, found: doneLines.length });
+    audit2({ event: `${spec.label}_done_migrated`, count: appended, found: doneLines.length });
     return { skipped: false, count: appended, backup };
   });
 }
-function runBookDoneMigrations(guard, dataDir, settingsDir, audit, now = Date.now()) {
-  return bookSpecs(dataDir).map((spec) => migrateBookDone(guard, spec, settingsDir, audit, now));
+function runBookDoneMigrations(guard, dataDir, settingsDir, audit2, now = Date.now()) {
+  return bookSpecs(dataDir).map((spec) => migrateBookDone(guard, spec, settingsDir, audit2, now));
 }
 
 // src/notepad/tool.ts
@@ -1479,6 +1576,201 @@ ${items.join("\n")}` };
   };
 }
 
+// src/profile/projects-tool.ts
+var RUN_ID = "projects-tool";
+var DEFAULT_LIMIT = 20;
+var MAX_LIMIT = 50;
+function fail(reason, hint) {
+  return { ok: false, reason, ...hint ? { hint } : {}, message: hint ? `${reason}\u3002${hint}` : reason };
+}
+function clean4(v) {
+  return String(v ?? "").trim();
+}
+function audit(deps, entry) {
+  try {
+    appendAuditLine(deps.dataDir + "/logs/heartbeat.jsonl", entry);
+  } catch {
+  }
+}
+function findEntry(deps, id) {
+  const doc = loadProfile(deps.guard, profileFilePath(deps.dataDir));
+  for (const partition of PARTITIONS) {
+    const entry = doc.partitions[partition]?.entries.find((e) => e.id === id);
+    if (!entry) continue;
+    if (partition !== "projects") return { wrongPartition: partition };
+    return { entry, partition };
+  }
+  return { missing: true };
+}
+function rowOf(project, now, guard, dataDir, entry) {
+  const until = activeUntilOf(project, guard, dataDir);
+  return {
+    id: project.id,
+    status: statusOf(project, now, guard, dataDir),
+    topic: entry?.topic ?? "",
+    subTopic: entry?.subTopic ?? "",
+    content: entry?.content ?? "",
+    closedAt: project.closedAt,
+    closedBy: project.closedBy,
+    activeUntil: until === 0 ? null : until
+  };
+}
+function isProjectsCompanionSession(guard, paths, session) {
+  if (!session?.id) return false;
+  if (session.id === homeSessionId(guard, paths)) return false;
+  if (isSubagentSession(session)) return false;
+  return loadBindings(guard, paths.settingsDir).bindings.some((b) => b.sessionId === session.id && (b.observe || b.deliver));
+}
+function buildProjectsTool(deps) {
+  return {
+    name: "projects",
+    description: "\u8FDB\u884C\u4E2D\u9879\u76EE\u72B6\u6001\u5DE5\u5177\uFF08\u966A\u4F34\u4F1A\u8BDD\u4E13\u7528\uFF09\u3002action=list \u5217\u51FA\u9879\u76EE\u53CA\u5176\u72B6\u6001\uFF08active \u6D3B\u8DC3 / dormant \u4F11\u7720 / closed \u5DF2\u7ED3\u6848\uFF0C\u542B\u6BCF\u6761\u7684 activeUntil \u4E0E\u7ED3\u6848\u4FE1\u606F\uFF0CincludeClosed=true \u624D\u5E26\u5DF2\u7ED3\u6848\u7684\u884C\uFF0Climit \u9ED8\u8BA4 20\u3001\u6700\u591A 50\uFF09\uFF1Baction=close \u7ED3\u6848\u4E00\u4E2A\u9879\u76EE\uFF08id \u5FC5\u586B\uFF0C\u5DF2\u7ED3\u6848\u7684\u91CD\u590D close \u5E42\u7B49\u6210\u529F\uFF0C\u4E0D\u6539\u53D8\u4EC0\u4E48\uFF09\uFF1Baction=wake \u5524\u9192\u5DF2\u7ED3\u6848\u6216\u4F11\u7720\u7684\u9879\u76EE\uFF08id \u5FC5\u586B\uFF1A\u5DF2\u7ED3\u6848=\u64A4\u9500\u7ED3\u6848\uFF0C\u4F11\u7720=\u624B\u52A8\u7EED\u671F\uFF0C\u6D3B\u8DC3=\u5E42\u7B49\u4E0D\u52A8\uFF09\u3002\u7ED3\u6848\u4E0E\u5524\u9192\u90FD\u4F1A\u5199\u8FDB\u9879\u76EE\u65E5\u5FD7\u5E76\u53EF\u5728\u4EE5\u540E\u56DE\u653E\uFF1B\u65F6\u95F4\u7531\u7CFB\u7EDF\u53D6\uFF0C\u4E0D\u8981\u81EA\u5DF1\u7F16\u65F6\u95F4\u3002",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "close", "wake"], description: "list=\u5217\u51FA\uFF0Cclose=\u7ED3\u6848\uFF0Cwake=\u5524\u9192" },
+        id: { type: "string", description: "action=close/wake \u65F6\u5FC5\u586B\uFF1A\u9879\u76EE\u6761\u76EE id\uFF08list \u53EF\u67E5\uFF09" },
+        includeClosed: { type: "boolean", description: "action=list \u53EF\u9009\uFF1Atrue=\u8FDE\u5DF2\u7ED3\u6848\u7684\u9879\u76EE\u4E00\u8D77\u8FD4\u56DE" },
+        limit: { type: "number", description: `action=list \u53EF\u9009\uFF1A\u8FD4\u56DE\u6761\u6570\u4E0A\u9650\uFF08\u9ED8\u8BA4 ${DEFAULT_LIMIT}\uFF0C\u6700\u591A ${MAX_LIMIT}\uFF09` }
+      },
+      required: ["action"],
+      additionalProperties: false
+    },
+    output: {
+      schema: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          reason: { type: "string" },
+          hint: { type: "string" },
+          message: { type: "string" },
+          changed: { type: "boolean" },
+          rows: { type: "array" },
+          counts: { type: "object" }
+        },
+        required: ["ok"],
+        additionalProperties: false
+      },
+      render: (_args, value) => {
+        const v = value;
+        return [{ type: "text", text: String(v.message ?? "") }];
+      }
+    },
+    timeoutMs: 5e3,
+    // close/wake go through commitOps (read-modify-write on profile.json +
+    // the projection); never parallel.
+    isConcurrencySafe: () => false,
+    async execute(rawArgs, exec) {
+      const session = exec?.agent?.session;
+      if (deps.isCompanionSession && session?.id && !deps.isCompanionSession(session)) {
+        try {
+          deps.onBlocked?.(session.id);
+        } catch {
+        }
+        return fail("projects \u5DE5\u5177\u53EA\u5728\u966A\u4F34\u4E3B\u4F1A\u8BDD\u53EF\u7528");
+      }
+      const a = rawArgs ?? {};
+      const action = clean4(a.action);
+      if (action === "list") return runList(a);
+      if (action === "close") return runClose(a);
+      if (action === "wake") return runWake(a);
+      return fail(`\u672A\u77E5 action\uFF1A${action || "\uFF08\u7A7A\uFF09"}`, "\u53EF\u9009\u503C\uFF1Alist / close / wake");
+    }
+  };
+  function runList(a) {
+    const now = deps.getNow();
+    const loaded = loadProjectsState(deps.guard, deps.dataDir);
+    if (!loaded.ok) {
+      return fail("\u9879\u76EE\u72B6\u6001\u8BFB\u53D6\u5931\u8D25\uFF1A" + String(loaded.reason ?? "unreadable"), "\u72B6\u6001\u6587\u4EF6\u635F\u574F\u65F6\u5148\u8D70 profile \u4FA7\u7684\u91CD\u5EFA\u5165\u53E3\uFF0C\u4E0D\u8981\u53CD\u590D\u91CD\u8BD5");
+    }
+    const doc = loadProfile(deps.guard, profileFilePath(deps.dataDir));
+    const entries = new Map((doc.partitions.projects?.entries ?? []).map((e) => [e.id, e]));
+    const counts = { active: 0, dormant: 0, closed: 0 };
+    for (const project of loaded.state.projects) counts[statusOf(project, now, deps.guard, deps.dataDir)] += 1;
+    const includeClosed = a.includeClosed === true;
+    let limit = Number(a.limit);
+    if (!Number.isFinite(limit) || limit <= 0) limit = DEFAULT_LIMIT;
+    limit = Math.min(Math.floor(limit), MAX_LIMIT);
+    const rows = loaded.state.projects.filter((project) => includeClosed || project.closedAt === null).slice(0, limit).map((project) => rowOf(project, now, deps.guard, deps.dataDir, entries.get(project.id)));
+    return {
+      ok: true,
+      rows,
+      counts,
+      message: `\u9879\u76EE ${loaded.state.projects.length} \u6761\uFF08\u6D3B\u8DC3 ${counts.active} / \u4F11\u7720 ${counts.dormant} / \u5DF2\u7ED3\u6848 ${counts.closed}\uFF09\uFF0C\u8FD4\u56DE ${rows.length} \u884C`
+    };
+  }
+  function runClose(a) {
+    const id = clean4(a.id);
+    if (!id) return fail("close \u9700\u8981 id\uFF08\u7528 projects list \u67E5\uFF09");
+    const found = findEntry(deps, id);
+    if ("missing" in found) return fail(`close \u76EE\u6807\u4E0D\u5B58\u5728\uFF1A${id}\uFF08\u7528 projects list \u67E5\uFF09`);
+    if ("wrongPartition" in found) return fail(`close \u53EA\u7ED9 projects \u5206\u533A\u7684\u6761\u76EE\u7ED3\u6848\uFF1A${id} \u5728 ${found.wrongPartition} \u5206\u533A`);
+    if (found.entry.validTo !== null) {
+      return fail(`close \u76EE\u6807\u5DF2\u4F5C\u5E9F\uFF1A${id}\uFF08validTo=${found.entry.validTo}\uFF09`, "\u4F5C\u5E9F\u6761\u76EE\u4E0D\u7528\u7ED3\u6848");
+    }
+    const loaded = loadProjectsState(deps.guard, deps.dataDir);
+    if (!loaded.ok) return fail("\u9879\u76EE\u72B6\u6001\u8BFB\u53D6\u5931\u8D25\uFF1A" + String(loaded.reason ?? "unreadable"));
+    const project = findProject(loaded.state, id);
+    if (!project) {
+      return fail(`project_not_tracked: ${id} \u8FD8\u6CA1\u6709\u4EFB\u4F55\u8FDB\u884C\u4E2D\u8BB0\u5F55\uFF0C\u5148 TOUCH \u518D close`);
+    }
+    if (project && project.closedAt !== null) {
+      return { ok: true, changed: false, id, message: "\u5DF2\u7ED3\u6848\uFF0C\u65E0\u9700\u91CD\u590D\u64CD\u4F5C" };
+    }
+    const now = deps.getNow();
+    const outcome = commitOps(deps.guard, deps.dataDir, [], {
+      runId: RUN_ID,
+      policy: deps.policy,
+      now,
+      projectEvents: [{ type: "close", id, at: new Date(now).toISOString(), by: "chat-tool" }]
+    });
+    if (outcome.rejected.length !== 0) {
+      return fail(outcome.rejected[0]?.reason ?? "store \u62D2\u7EDD\u4E86\u8FD9\u6761\u64CD\u4F5C");
+    }
+    audit(deps, { event: "project_close", runId: RUN_ID, id, by: "chat-tool" });
+    return { ok: true, changed: true, id, message: `\u5DF2\u7ED3\u6848\uFF1A${id}\uFF08closedBy=chat-tool\uFF0C\u4E4B\u540E\u53EF\u4EE5\u7528 wake \u5524\u9192\uFF09` };
+  }
+  function runWake(a) {
+    const id = clean4(a.id);
+    if (!id) return fail("wake \u9700\u8981 id\uFF08\u7528 projects list \u67E5\uFF09");
+    const loaded = loadProjectsState(deps.guard, deps.dataDir);
+    if (!loaded.ok) return fail("\u9879\u76EE\u72B6\u6001\u8BFB\u53D6\u5931\u8D25\uFF1A" + String(loaded.reason ?? "unreadable"));
+    const project = findProject(loaded.state, id);
+    if (!project) {
+      return { ok: false, reason: "\u8BE5\u9879\u76EE\u672A\u7ED3\u6848\uFF0C\u65E0\u9700\u5524\u9192" };
+    }
+    const now = deps.getNow();
+    if (project.closedAt === null) {
+      if (statusOf(project, now, deps.guard, deps.dataDir) === "active") {
+        return { ok: true, changed: false, id, message: "\u9879\u76EE\u6B63\u6D3B\u8DC3\uFF0C\u65E0\u9700\u7EED\u671F" };
+      }
+      const at = new Date(now).toISOString();
+      const refreshed = commitOps(deps.guard, deps.dataDir, [], {
+        runId: RUN_ID,
+        policy: deps.policy,
+        now,
+        projectEvents: [{ type: "touch", id, touches: [{ source: "hand", at, ref: "chat-tool" }] }]
+      });
+      if (refreshed.rejected.length !== 0) {
+        return fail(refreshed.rejected[0]?.reason ?? "store \u62D2\u7EDD\u4E86\u8FD9\u6761\u64CD\u4F5C");
+      }
+      audit(deps, { event: "project_refresh", runId: RUN_ID, id, by: "chat-tool" });
+      return { ok: true, changed: true, id, message: `\u5DF2\u7EED\u671F\uFF1A${id}\uFF08\u6D3B\u8DC3\u7A97\u53E3\u4ECE ${at} \u8D77\u91CD\u65B0\u8BA1\u7B97\uFF09` };
+    }
+    const outcome = commitOps(deps.guard, deps.dataDir, [], {
+      runId: RUN_ID,
+      policy: deps.policy,
+      now,
+      projectEvents: [{ type: "wake", id, at: new Date(now).toISOString() }]
+    });
+    if (outcome.rejected.length !== 0) {
+      return fail(outcome.rejected[0]?.reason ?? "store \u62D2\u7EDD\u4E86\u8FD9\u6761\u64CD\u4F5C");
+    }
+    audit(deps, { event: "project_wake", runId: RUN_ID, id, by: "chat-tool" });
+    return { ok: true, changed: true, id, message: `\u5DF2\u5524\u9192\uFF1A${id}\uFF08\u56DE\u5230\u672A\u7ED3\u6848\u72B6\u6001\uFF0C\u7EED\u671F\u7167\u65E7\u8D70 person_write \u7684 TOUCH\uFF09` };
+  }
+}
+
 // src/sources/bilibili.ts
 import fs6 from "fs";
 import path6 from "path";
@@ -1655,7 +1947,7 @@ async function runBilibiliSource(deps) {
     say(`bilibili: history/cursor code ${res.code} \u2014 skipping this round`);
     return { skipped: `code-${res.code}` };
   }
-  const audit = deps.audit ?? NO_AUDIT;
+  const audit2 = deps.audit ?? NO_AUDIT;
   const recent = new Set(pruneBvids(state, now).bvids.map((e) => e.bvid));
   const result = { fetched: res.list.length, added: 0, dropped: 0, deduped: 0 };
   const fresh = [];
@@ -1686,7 +1978,7 @@ async function runBilibiliSource(deps) {
         category: "topic",
         noMerge: true,
         ttlDaysOverride: BILI_SEED_TTL_DAYS
-      }, now, audit);
+      }, now, audit2);
       fresh.push({ bvid, at: now });
       if (added.kind === "added") result.added = (result.added ?? 0) + 1;
       else result.deduped = (result.deduped ?? 0) + 1;
@@ -1788,6 +2080,8 @@ var Config = z.object({
   notepadTool: z.boolean().default(true),
   /** v2.0.0 摘抄本工具：留句子和小事的地方（默认开）。 */
   excerptTool: z.boolean().default(true),
+  /** v2.5.0 项目状态工具：陪伴会话的 list/close/wake（默认开）。 */
+  projectsTool: z.boolean().default(true),
   /** v1.8.0 引擎室追加工具：逗号分隔的全局工具名，存在才加入白名单（bili 压缩工具自动探测，无需手填）。 */
   extraTools: z.string().default(""),
   /**
@@ -1842,7 +2136,7 @@ function apply(ctx, config = {}) {
   };
   const performPersonFallbackRegister = (why) => {
     ctx.inject(["tools"], (scoped) => {
-      const audit = (entry) => {
+      const audit2 = (entry) => {
         try {
           appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), entry);
         } catch {
@@ -1862,24 +2156,9 @@ function apply(ctx, config = {}) {
           }
         };
         const defs = createProfileTools({ guard, dataDir: paths.dataDir, policy, getNow: () => Date.now(), ...gate });
-        let whenUsed = true;
-        for (const def of defs) {
-          const name2 = def.name ?? "person";
-          try {
-            tools.register(def, { when: homeOnly });
-          } catch {
-            whenUsed = false;
-            try {
-              tools.register(def);
-              audit({ event: "person_tool_when_unsupported", tool: name2, reason: why });
-            } catch (e2) {
-              audit({ event: "person_tool_register_failed", tool: name2, error: String(e2).slice(0, 160) });
-            }
-          }
-        }
-        audit({ event: "person_tool_registered", mode: whenUsed ? "global-when" : "global-gate", registered: true, reason: why });
+        registerPersonToolsFallback(tools, defs, homeOnly, why, audit2);
       } catch (e) {
-        audit({ event: "person_tool_register_failed", error: String(e).slice(0, 160) });
+        audit2({ event: "person_tool_register_failed", error: String(e).slice(0, 160) });
       }
     });
   };
@@ -1916,7 +2195,7 @@ function apply(ctx, config = {}) {
     const service = presetCtx.agentPresets;
     const presetId = config.agentPreset || "heartbeat";
     const installEnabled = config.installPreset !== false;
-    const audit = (entry) => {
+    const audit2 = (entry) => {
       try {
         appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), entry);
       } catch (e) {
@@ -1924,7 +2203,7 @@ function apply(ctx, config = {}) {
       }
     };
     presetRegistration = registerHeartbeatPreset(service, presetId, installEnabled).then((result2) => {
-      audit({ event: "preset_register", ...result2 });
+      audit2({ event: "preset_register", ...result2 });
       if (typeof result2.disposer === "function") {
         if (presetDisposed) {
           void Promise.resolve(result2.disposer()).catch((e) => {
@@ -1951,7 +2230,7 @@ function apply(ctx, config = {}) {
       ...root === void 0 ? { rosterKnown: service !== void 0 } : { root },
       enabled: installEnabled
     });
-    audit({ event: "preset_install", ...result });
+    audit2({ event: "preset_install", ...result });
     const line = describeInstall(result);
     if (result.action === "error" || result.action === "skipped-no-root") {
       ctx.logger.warn("heartbeat: %s", line);
@@ -2058,10 +2337,20 @@ function apply(ctx, config = {}) {
     visionEngine: visionEngineUiRef,
     concludeSilentTurn: concludeSilentTurnRef,
     psyEnabled: getRuntime().policy.profile.psyEnabled,
+    // 项目活跃 TTL（批次5，DESIGN §9-B3）：policy 用户层字段，每次现读，
+    // 所以这里直接给 resolver 的现值而不是内存 ref。
+    projectsTtlDays: resolveProjectsTtlDays(guard, paths.dataDir),
     quietStart: getRuntime().policy.gate.quietHours.start,
     quietEnd: getRuntime().policy.gate.quietHours.end
   });
   const uiSet = (patch) => {
+    if (patch.projectsTtlDays !== void 0) {
+      const ttl = patch.projectsTtlDays;
+      if (typeof ttl !== "number" || !Number.isInteger(ttl) || ttl < 1 || ttl > 60) {
+        throw new Error("projectsTtlDays must be an integer within [1, 60]");
+      }
+      updateUserPolicy(guard, paths.settingsDir, { profile: { projectsTtlDays: ttl } });
+    }
     if (typeof patch.psyEnabled === "boolean") {
       updateUserPolicy(guard, paths.settingsDir, { profile: { psyEnabled: patch.psyEnabled } });
       getRuntime().policy.profile.psyEnabled = patch.psyEnabled;
@@ -2083,7 +2372,7 @@ function apply(ctx, config = {}) {
   const deliverySessionVerdict = (session) => checkDeliverySession({ sessionId: session.id, session, guard, settingsDir: paths.settingsDir });
   const registerGlobalTool = (name2, build, when) => {
     ctx.inject(["tools"], (scoped) => {
-      const audit = (entry) => {
+      const audit2 = (entry) => {
         try {
           appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), entry);
         } catch {
@@ -2091,20 +2380,9 @@ function apply(ctx, config = {}) {
       };
       try {
         const tools = scoped.tools;
-        if (!tools || typeof tools.register !== "function") throw new Error("ToolRuntime.register unavailable on this host");
-        if (when) {
-          try {
-            tools.register(build(), { when });
-          } catch {
-            tools.register(build());
-            audit({ event: `${name2}_tool_when_unsupported` });
-          }
-        } else {
-          tools.register(build());
-        }
-        audit({ event: `${name2}_tool_registered` });
+        executeToolRegistration(tools, { name: name2, build, when }, audit2);
       } catch (e) {
-        audit({ event: `${name2}_tool_register_failed`, error: String(e).slice(0, 160) });
+        audit2({ event: `${name2}_tool_register_failed`, error: String(e).slice(0, 160) });
       }
     });
   };
@@ -2160,9 +2438,29 @@ function apply(ctx, config = {}) {
   if (config.excerptTool !== false) {
     registerGlobalTool("excerpt", () => buildExcerptTool(guard, excerptFilePath(paths.dataDir)));
   }
+  if (config.projectsTool !== false) {
+    const projectsAllowed = (session) => isProjectsCompanionSession(guard, paths, session);
+    registerGlobalTool(
+      "projects",
+      () => buildProjectsTool({
+        guard,
+        dataDir: paths.dataDir,
+        policy,
+        getNow: () => Date.now(),
+        isCompanionSession: (session) => projectsAllowed(session),
+        onBlocked: (sessionId) => {
+          try {
+            appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), { event: "projects_tool_blocked", sessionId });
+          } catch {
+          }
+        }
+      }),
+      (context) => projectsAllowed(context.agent?.session)
+    );
+  }
   startOrchestrator(deps);
   ctx.effect(() => {
-    const audit = (entry) => {
+    const audit2 = (entry) => {
       try {
         appendAuditLine(guard.assert(paths.logsDir + "/heartbeat.jsonl"), entry);
       } catch {
@@ -2174,7 +2472,7 @@ function apply(ctx, config = {}) {
       } catch {
       }
     };
-    return startBilibiliSource({ guard, paths, policy: getRuntime().policy, audit, debug });
+    return startBilibiliSource({ guard, paths, policy: getRuntime().policy, audit: audit2, debug });
   }, "heartbeat: bilibili source");
   const statusReader = new StatusReader();
   registerStatusbarSection(ctx, guard, paths, {

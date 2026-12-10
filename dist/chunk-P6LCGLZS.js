@@ -1,11 +1,11 @@
 import {
   SNAPSHOT_ARCHIVE_NAME_RE
-} from "./chunk-ERRPMYKB.js";
+} from "./chunk-YAQRQ2AE.js";
 import {
   isEncrypted,
   loadEncryptedText,
   saveEncryptedText
-} from "./chunk-GOLMRQRW.js";
+} from "./chunk-NIZMKK7U.js";
 
 // src/vault/migrate.ts
 import fs from "fs";
@@ -42,7 +42,12 @@ var MIGRATE_FILES = [
   "cursors.json",
   // v1.9.0: persona report log + topic preference stats
   "seed_report.jsonl",
-  "preference.json"
+  "preference.json",
+  // v2.5.0 (DESIGN-NEXT §7 / §9-F26): the in-flight project projection travels
+  // with the memory (project ids + renewal times). Name only — the owning
+  // module (profile/projects.ts) is committed separately and is not imported
+  // here. H-19 keeps this list paired with BURN_LIST (burn-list.ts).
+  "projects-state.json"
 ];
 var MIGRATE_ARCHIVE_RE = /^profile_journal\.archive-\d+\.jsonl$/;
 var MIGRATE_WEEKLY_RE = /^weekly\/[^/\\]+\.json$/;
@@ -277,4 +282,4 @@ export {
   decryptContainer,
   applyMigrationEntries
 };
-//# sourceMappingURL=chunk-AJ5JAQVB.js.map
+//# sourceMappingURL=chunk-P6LCGLZS.js.map
