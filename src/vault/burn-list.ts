@@ -73,6 +73,16 @@ export const BURN_LIST: BurnTarget[] = [
   // (profile.json.before-restore-<ts>) — a full copy of the pre-restore
   // memory, so it burns with the rest (same reasoning as .bak-migrate above).
   { match: /^profile\.json\.before-restore-\d{14}(-\d+)?$/, note: '画像恢复前备份（profile restore 产物）' },
+  // v2.5.0 (DESIGN-NEXT §7 / §9-F26): profile restore backs the in-flight
+  // project projection up the same way (store.ts restoreAt, next to the
+  // profile.json copy above) — projects-state.json.before-restore-<ts>[-N].
+  // It is the SAME project memory as the live projection: project ids,
+  // renewal times and closed-record markers, only older and unencrypted
+  // relative to the live row. A burn that left it behind left "which projects
+  // the user was working on" readable on disk, so the privacy wipe had a hole.
+  // The regex is anchored on the prefix (not a prefix target) because the
+  // canonical projects-state.json must stay matched by its own row only.
+  { match: /^projects-state\.json\.before-restore-\d{14}(-\d+)?$/, note: '项目状态恢复前备份（profile restore 产物；含项目 ID 与续期时间）' },
   { file: 'cursors.json', note: '观察游标（会话事件位点）' },
   { file: 'seed_report.jsonl', note: '投递报账日志（加密）' },
   { file: 'preference.json', note: '话题偏好统计' },
