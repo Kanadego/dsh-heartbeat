@@ -14,3 +14,7 @@ scripts/migrate-v1-seeds.mjs
 %SystemDrive%/
 .local/
 .worktrees/
+
+# 本地草稿（不入库）
+docs/PLAN-2.4.1.md
+docs/issue-14-reply-draft.md
