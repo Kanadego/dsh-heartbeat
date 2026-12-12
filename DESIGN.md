@@ -75,7 +75,7 @@ projects 分区仍保存项目画像条目，运行状态由 `projects-state.jso
 | 目录 / 文件                                                          | 核心职责                                                               |
 | -------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | `src/index.ts`                                                       | Cordis 入口：配置、工作区、预设、工具、RPC、状态栏、B 站源与主循环装配 |
-| `src/core/orchestrator.ts`                                           | 单跳生命周期、引擎室旋转、观察/闲逛/周报/表达/投递编排                 |
+| `src/core/orchestrator.ts`                                           | 单跳编排入口；轮次/阶段/投递/引擎室运行时分置 `src/core/orchestrator/` |
 | `src/core/material.ts`                                               | 候选组装、素材包、事实沉默判定、报账对账与反刍提示词                   |
 | `src/core/decision-filter.ts`                                        | 决策轮 `exclude` 声明解析、候选过滤与风格提示派生                      |
 | `src/core/session-gate.ts`、`bindings.ts` | 会话健康判定、观察/投递绑定、自动摘绑 |
@@ -115,7 +115,7 @@ projects 分区仍保存项目画像条目，运行状态由 `projects-state.jso
 | `gate.json` | KHBV2 | `src/core/orchestrator/home/beat-state.ts`（`orchestrator.ts` 只做 re-export） | 引擎室 sessionId、运行时状态与最近一次排除声明 `lastExclude`（≤8 条） |
 | `sent.json` | KHBV2 | `src/gate/gate.ts` | 今日表达记录，门禁计数与冷却依据 |
 | `focus.json` | 明文 | `src/core/focus-store.ts` | 专注模式 `{until,minutes,since,via}` |
-| `cursors.json` | 明文 | `src/core/orchestrator.ts` | 各观察会话已消费到的事件 seq 游标 |
+| `cursors.json` | 明文 | `src/core/orchestrator/observe.ts` | 各观察会话已消费到的事件 seq 游标 |
 | `seeds.jsonl` | KHBV2 | `src/seeds/pool.ts` | 活跃与归档素材池 |
 | `seed_report.jsonl` | KHBV2 | `src/seeds/report.ts` | 报账环，最多保留 400 条 |
 | `notepad.json` | KHBV2 | `src/notepad/store.ts` | 单格心事匣 |
@@ -163,7 +163,7 @@ projects 分区仍保存项目画像条目，运行状态由 `projects-state.jso
 
 ### 3.1 单跳的完整生命周期
 
-一次心跳由四种情况触发：定时器到期、插件启动后的首跳、省流恢复，以及引擎室获取失败后的延迟重试。`src/core/orchestrator.ts` 的 `beat(deps, trigger)` 是主入口，`trigger` 取 `interval` / `startup` / `wake` / `retry`；阶段名与审计一致，包括 `maintenance`、`collect`、`wander`、`refill_wander`、`expression`。启动首跳不消耗心事匣序号；重试采用指数退避，最长等待 30 分钟。
+一次心跳由四种情况触发：定时器到期、插件启动后的首跳、省流恢复，以及引擎室获取失败后的延迟重试。`src/core/orchestrator/beat.ts` 的 `beat(deps, trigger)` 是主入口，`trigger` 取 `interval` / `startup` / `wake` / `retry`；阶段名与审计一致，包括 `maintenance`、`collect`、`wander`、`refill_wander`、`expression`。启动首跳不消耗心事匣序号；重试采用指数退避，最长等待 30 分钟。
 
 主循环按固定顺序执行。前面的阶段决定本拍是否继续，后面的阶段只在条件满足时运行。
 
@@ -414,15 +414,15 @@ B 站源独立于心跳主循环，由 `BILI_FETCH_INTERVAL_MS` 控制为每两�
 
 | 常量 | 当前值 | 实现位置 | 说明 |
 | --- | --- | --- | --- |
-| `HOME_ROTATE_EVENT_COUNT` | `3000` | `src/core/orchestrator.ts` | 引擎室主动旋转阈值 |
-| `IDLE_WAIT_TIMEOUT_MS` | `240_000` | `src/core/orchestrator.ts` | 引擎室回合等待空闲默认超时 |
-| `EXPRESSION_IDLE_WAIT_MS` | `600_000` | `src/core/orchestrator.ts` | 表达回合等待目标空闲上限 |
-| `BEAT_WATCHDOG_MS` | `2_700_000` | `src/core/orchestrator.ts` | 单跳看门狗 |
-| `MAINTENANCE_TIMEOUT_MS` | `600_000` | `src/core/orchestrator.ts` | 维护阶段超时 |
-| `COLLECT_TIMEOUT_MS` | `300_000` | `src/core/orchestrator.ts` | 采集阶段超时 |
-| `WANDER_TIMEOUT_MS` | `900_000` | `src/core/orchestrator.ts` | 闲逛 / 补货阶段超时 |
-| `TOKEN_SAVER_IDLE_SECONDS` | `1800` | `src/core/orchestrator.ts` | 省流空闲阈值 |
-| `TOKEN_SAVER_WAKE_MS` | `180_000` | `src/core/orchestrator.ts` | 省流唤醒探测间隔 |
+| `HOME_ROTATE_EVENT_COUNT` | `3000` | `src/core/orchestrator/home/agent-runtime.ts` | 引擎室主动旋转阈值 |
+| `IDLE_WAIT_TIMEOUT_MS` | `240_000` | `src/core/orchestrator/turn.ts` | 引擎室回合等待空闲默认超时 |
+| `EXPRESSION_IDLE_WAIT_MS` | `600_000` | `src/core/orchestrator/delivery.ts` | 表达回合等待目标空闲上限 |
+| `BEAT_WATCHDOG_MS` | `2_700_000` | `src/core/orchestrator/beat.ts` | 单跳看门狗 |
+| `MAINTENANCE_TIMEOUT_MS` | `600_000` | `src/core/orchestrator/beat.ts` | 维护阶段超时 |
+| `COLLECT_TIMEOUT_MS` | `300_000` | `src/core/orchestrator/beat.ts` | 采集阶段超时 |
+| `WANDER_TIMEOUT_MS` | `900_000` | `src/core/orchestrator/beat.ts` | 闲逛 / 补货阶段超时 |
+| `TOKEN_SAVER_IDLE_SECONDS` | `1800` | `src/core/orchestrator/beat.ts` | 省流空闲阈值 |
+| `TOKEN_SAVER_WAKE_MS` | `180_000` | `src/core/orchestrator/beat.ts` | 省流唤醒探测间隔 |
 | `SESSION_GATE_TTL_MS` | `60_000` | `src/core/session-gate.ts` | 会话闸门缓存 |
 | `BROKEN_STRIKES_TO_REMOVE` | `3` | `src/core/session-gate.ts` | 坏会话自动解绑振数 |
 | `REPORT_KEEP` | `400` | `src/seeds/report.ts` | 报账环上限 |
