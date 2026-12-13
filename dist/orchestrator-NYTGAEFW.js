@@ -32,6 +32,7 @@ import {
   makeHomeSetup,
   markHomeRotateIfOverflow,
   nativeVisionTurn,
+  parseExtraTools,
   parseJsonBlock,
   pauseFocus,
   pickSpokenLine,
@@ -55,14 +56,14 @@ import {
   userActiveInBoundSessions,
   waitForVisibleTool,
   withTimeout
-} from "./chunk-75TWHAMI.js";
+} from "./chunk-GEFN2XWU.js";
 import "./chunk-4OQXAHU5.js";
-import "./chunk-YRNPTSCK.js";
+import "./chunk-LIBHNGLT.js";
 import "./chunk-5CVAW5AS.js";
 import "./chunk-YD2K4HNT.js";
 import "./chunk-2PAD7BXK.js";
-import "./chunk-DMQ6LN2K.js";
-import "./chunk-6MJ6YUYH.js";
+import "./chunk-U6MFHXI6.js";
+import "./chunk-VTB5FOTT.js";
 import "./chunk-NIZMKK7U.js";
 import "./chunk-66IUDHCY.js";
 export {
@@ -99,6 +100,7 @@ export {
   makeHomeSetup,
   markHomeRotateIfOverflow,
   nativeVisionTurn,
+  parseExtraTools,
   parseJsonBlock,
   pauseFocus,
   pickSpokenLine,
@@ -123,4 +125,4 @@ export {
   waitForVisibleTool,
   withTimeout
 };
-//# sourceMappingURL=orchestrator-DF6THHT5.js.map
+//# sourceMappingURL=orchestrator-NYTGAEFW.js.map

@@ -3,7 +3,7 @@ import {
   collectMigrationEntries,
   decryptContainer,
   encryptContainer
-} from "../chunk-UVLU5Z6C.js";
+} from "../chunk-PSJNRZ7E.js";
 import {
   BUNDLED_PRESET_ID,
   EXCERPT_HEADER,
@@ -50,10 +50,10 @@ import {
   sendNewMessageHint,
   surfaceSeed,
   weeklyDirPath
-} from "../chunk-YRNPTSCK.js";
+} from "../chunk-LIBHNGLT.js";
 import {
   localDayKey
-} from "../chunk-DMQ6LN2K.js";
+} from "../chunk-U6MFHXI6.js";
 import {
   SNAPSHOT_ARCHIVE_NAME_RE,
   appendAuditLine,
@@ -64,7 +64,7 @@ import {
   rebuildProfile,
   verifyProfile,
   wipeProfile
-} from "../chunk-6MJ6YUYH.js";
+} from "../chunk-VTB5FOTT.js";
 import {
   containerKind,
   dshHomeDir,
@@ -731,7 +731,7 @@ async function verbProfile(c) {
       return 0;
     }
     case "snapshot": {
-      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-AWMHAZHF.js");
+      const { snapshotDue, snapshotProfile, SNAPSHOT_THRESHOLD } = await import("../snapshot-DYA2JZOQ.js");
       const { needed, lines } = snapshotDue(guard, paths.dataDir);
       console.log(`journal ${lines} \u6761\uFF08\u9608\u503C ${SNAPSHOT_THRESHOLD}\uFF09`);
       if (!needed && !rest.includes("--force")) {
@@ -748,8 +748,8 @@ async function verbProfile(c) {
       return 0;
     }
     case "snapshots": {
-      const { listSnapshots, readSnapshotFile } = await import("../store-CIVNQCCV.js");
-      const { resolveRetentionDays } = await import("../snapshot-AWMHAZHF.js");
+      const { listSnapshots, readSnapshotFile } = await import("../store-WCKCLB6U.js");
+      const { resolveRetentionDays } = await import("../snapshot-DYA2JZOQ.js");
       const days = Number(flag(rest, "--days")) || resolveRetentionDays(guard, paths.dataDir);
       if (!(days > 0)) {
         console.error("--days must be a positive number");
@@ -770,7 +770,7 @@ async function verbProfile(c) {
       return 0;
     }
     case "restore": {
-      const { restoreAt } = await import("../store-CIVNQCCV.js");
+      const { restoreAt } = await import("../store-WCKCLB6U.js");
       const at = flag(rest, "--at");
       if (!at) {
         console.error("usage: profile restore --at <ISO> [--dry-run]");
@@ -818,7 +818,7 @@ async function verbProfile(c) {
         console.error("usage: profile log --id <entryId>");
         return 1;
       }
-      const { readJournalTexts } = await import("../store-CIVNQCCV.js");
+      const { readJournalTexts } = await import("../store-WCKCLB6U.js");
       const touches = [];
       let prevContent = null;
       let prevValidTo = void 0;
@@ -960,7 +960,7 @@ async function verbSessions(c) {
   const root = path2.join(dshHomeDir(), "sessions");
   let found = 0;
   if (fs2.existsSync(root)) {
-    const { homeSessionId } = await import("../orchestrator-DF6THHT5.js");
+    const { homeSessionId } = await import("../orchestrator-NYTGAEFW.js");
     const own = homeSessionId(guard, paths);
     for (const slug of fs2.readdirSync(root)) {
       for (const id of fs2.readdirSync(path2.join(root, slug))) {
@@ -979,7 +979,7 @@ async function verbBind(c) {
   switch (sub) {
     case "list": {
       const data = loadBindings(guard, paths.settingsDir);
-      const { homeSessionId } = await import("../orchestrator-DF6THHT5.js");
+      const { homeSessionId } = await import("../orchestrator-NYTGAEFW.js");
       const own = homeSessionId(guard, paths);
       if (own) console.log(`\u5FC3\u8DF3\u6B63\u8EAB: ${own}\uFF08\u51B3\u7B56\u8F6E\u6B21\u53D1\u751F\u5730\uFF1Bbind remove \u5B83 = \u91CD\u7F6E\u6B63\u8EAB\uFF09`);
       for (const b of data.bindings) {
@@ -1007,7 +1007,7 @@ async function verbBind(c) {
         return 1;
       }
       console.log(removeBinding(guard, paths.settingsDir, id, { remember: true }) ? `UNBOUND ${id}` : "NOT_FOUND");
-      const { resetHomeSession } = await import("../orchestrator-DF6THHT5.js");
+      const { resetHomeSession } = await import("../orchestrator-NYTGAEFW.js");
       if (resetHomeSession(guard, paths, id)) {
         console.log("\u6CE8\u610F\uFF1A\u8FD9\u662F\u5FC3\u8DF3\u6B63\u8EAB\u4F1A\u8BDD\u3002\u5DF2\u91CD\u7F6E\u2014\u2014\u4E0B\u6B21\u5FC3\u8DF3\u5C06\u521B\u5EFA\u65B0\u7684\u6B63\u8EAB\u4F1A\u8BDD\uFF08\u65E7\u4F1A\u8BDD\u4E0D\u518D\u6709\u5FC3\u8DF3\uFF09");
       }
@@ -1081,7 +1081,7 @@ async function verbVault(c) {
 async function verbFocus(c) {
   const { sub, rest, decisionLog } = c;
   const { readFocusState, writeFocusState, clearFocusState } = await import("../focus-store-XGTPIVF6.js");
-  const { formatFocusClock } = await import("../orchestrator-DF6THHT5.js");
+  const { formatFocusClock } = await import("../orchestrator-NYTGAEFW.js");
   const audit = (entry) => {
     try {
       appendAuditLine(decisionLog, entry);

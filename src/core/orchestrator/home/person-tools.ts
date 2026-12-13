@@ -20,7 +20,12 @@ import type { OrchestratorDeps } from '../types.js';
  * without the plugin (or with the proxy down) simply don't get them.
  * `search_context` is deliberately NOT auto-added: dsh-acp registers a
  * different tool under the same name (see the 2026-09 restrict incident). */
-export const ENGINE_ROOM_EXTRA_TOOLS = ['compress', 'decompress', 'acp_status'];
+// issue #16 (2026-12-13): the delivery prompt hard-requires seed_report on
+// EVERY hop (material.ts REPORT_DECLARE + both SILENCE_DECLAREs), but the tool
+// was only registered globally in v1.9.0 and never added here — so a default
+// install had 「必须调用」 against a whitelist that did not contain it, and every
+// hop was scored as un-reported. Prompt-required tools MUST live in this list.
+export const ENGINE_ROOM_EXTRA_TOOLS = ['compress', 'decompress', 'acp_status', 'seed_report'];
 
 // ── engine-room person tools (v2.4.0, DEV-PLAN §二.1) ──────────────────────
 // person_write / person_read are registered on the ENGINE-ROOM AGENT's own

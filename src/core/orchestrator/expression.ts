@@ -14,7 +14,7 @@ import { throwIfAborted } from './abort.js';
 import { ledgerDoneHintTextKey, noteBeat, readBeatState, readLastExclude, writeBeatState } from './home/beat-state.js';
 import { deliverPackage } from './delivery.js';
 import { agentTurn, nativeVisionTurn, IDLE_WAIT_TIMEOUT_MS } from './turn.js';
-import { assembleCandidates, buildRuminationPrompt, type MaterialInput } from '../material.js';
+import { assembleCandidates, buildRuminationPrompt, freshnessNote, seedCandidateLine, type MaterialInput } from '../material.js';
 import { getRuntime } from '../runtime.js';
 import { runGate } from '../../gate/gate.js';
 import { ledgerDoneFilePath, ledgerDoneStampMs, ledgerFilePath, recentDone, scanPending, type LedgerEntry } from '../../ledger/ledger.js';
@@ -252,7 +252,9 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
     return;
   }
   const screen = await runScreenVision();
-  const seedsTop = offered.map((s) => `${s.id}: ${s.text.slice(0, 50)}`).join('\n');
+  // 2026-12-13: freshness is composed HERE, not baked into the caption — a
+  // seed that waited 20 hours in the pool must not read as 「刚看完」.
+  const seedsTop = offered.map((s) => seedCandidateLine(s, now)).join('\n');
   const staleLedger = scanPending(guard, ledgerFilePath(paths.dataDir), now).slice(0, 5)
     .map((e) => `- ${e.text}（${e.date}）`).join('\n');
   // 批次9/s2（DESIGN-NEXT §8 批次4 第3条）：勾掉一条账本 → 下一跳备料里提示一次。
@@ -470,7 +472,7 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   const materials: MaterialInput[] = [];
   for (const s of kept) {
     if (seedIds.includes(s.id)) {
-      materials.push({ id: s.id, text: s.text, used: s.used });
+      materials.push({ id: s.id, text: s.text + freshnessNote(s.observedAt, now), used: s.used });
       if (materials.length >= 3) break;
     }
   }

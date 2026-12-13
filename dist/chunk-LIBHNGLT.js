@@ -2,7 +2,7 @@ import {
   inHhMmWindow,
   localDayKey,
   minutesOfDay
-} from "./chunk-DMQ6LN2K.js";
+} from "./chunk-U6MFHXI6.js";
 import {
   appendAuditLine,
   isActive,
@@ -10,7 +10,7 @@ import {
   loadProfile,
   loadProjectsState,
   profileFilePath
-} from "./chunk-6MJ6YUYH.js";
+} from "./chunk-VTB5FOTT.js";
 import {
   loadEncryptedText,
   loadJson,
@@ -277,6 +277,9 @@ function addSeedLocked(guard, file, policy, input, now, audit) {
     kept.used = sameTopic.reduce((acc, s) => acc + s.used, 0);
     kept.lastEvidenceAt = [kept.lastEvidenceAt, nowIso, ...sameTopic.map((s) => s.lastEvidenceAt)].reduce((a, b) => parseIso(b) > parseIso(a) ? b : a);
     kept.expiresAt = new Date(Math.max(parseIso(kept.expiresAt), now + ttlMs)).toISOString();
+    if (input.observedAt && (!kept.observedAt || parseIso(input.observedAt) > parseIso(kept.observedAt))) {
+      kept.observedAt = input.observedAt;
+    }
     kept.protected = kept.protected || source === "hand" || source === "profile" && confidence >= 0.7;
     for (const extra of sameTopic.slice(1)) {
       extra.status = "archived";
@@ -343,6 +346,7 @@ function addSeedLocked(guard, file, policy, input, now, audit) {
     bornAt: nowIso,
     expiresAt: new Date(now + ttlMs).toISOString(),
     ...input.ttlDaysOverride !== void 0 ? { ttlDaysOverride: input.ttlDaysOverride } : {},
+    ...input.observedAt ? { observedAt: input.observedAt } : {},
     lastUsedAt: null,
     lastEvidenceAt: nowIso,
     status: "active"
@@ -1271,4 +1275,4 @@ export {
   buildWeeklyPrompt,
   renderTemplateReport
 };
-//# sourceMappingURL=chunk-YRNPTSCK.js.map
+//# sourceMappingURL=chunk-LIBHNGLT.js.map

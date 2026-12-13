@@ -75,6 +75,10 @@ export interface AddSeedInput {
   /** Per-seed TTL override in days (v2.2): wins over policy.seeds.ttlDays[tag]
    *  for THIS seed only; absent = the tag default, unchanged for everyone else. */
   ttlDaysOverride?: number;
+  /** Observation time of the underlying fact (ISO). Only sources that know it
+   *  set it (bilibili uses view_at); the seed text stays time-neutral and the
+   *  「约 N 小时前」 note is composed at package time. */
+  observedAt?: string;
 }
 
 export type DuplicateReason = 'exact' | 'normalized' | 'similar';
@@ -364,6 +368,11 @@ function addSeedLocked(
     kept.lastEvidenceAt = [kept.lastEvidenceAt, nowIso, ...sameTopic.map((s) => s.lastEvidenceAt)]
       .reduce((a, b) => (parseIso(b) > parseIso(a) ? b : a));
     kept.expiresAt = new Date(Math.max(parseIso(kept.expiresAt), now + ttlMs)).toISOString();
+    // Observation time follows the newer evidence (absent never clears an
+    // existing one: a source without view_at must not erase what we knew).
+    if (input.observedAt && (!kept.observedAt || parseIso(input.observedAt) > parseIso(kept.observedAt))) {
+      kept.observedAt = input.observedAt;
+    }
     kept.protected = kept.protected || source === 'hand' || (source === 'profile' && confidence >= 0.7);
     // remove the other same-topic actives (merged into kept)
     for (const extra of sameTopic.slice(1)) {
@@ -442,6 +451,7 @@ function addSeedLocked(
     bornAt: nowIso,
     expiresAt: new Date(now + ttlMs).toISOString(),
     ...(input.ttlDaysOverride !== undefined ? { ttlDaysOverride: input.ttlDaysOverride } : {}),
+    ...(input.observedAt ? { observedAt: input.observedAt } : {}),
     lastUsedAt: null,
     lastEvidenceAt: nowIso,
     status: 'active',

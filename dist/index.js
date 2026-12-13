@@ -40,6 +40,7 @@ import {
   notepadFilePath,
   notepadView,
   parseArchivedSessionIds,
+  parseExtraTools,
   pauseFocus,
   readNotepad,
   readSentState,
@@ -52,7 +53,7 @@ import {
   sessionEvents,
   startOrchestrator,
   writeNote
-} from "./chunk-75TWHAMI.js";
+} from "./chunk-GEFN2XWU.js";
 import {
   clearFocusState,
   readFocusState,
@@ -84,7 +85,7 @@ import {
   scanPending,
   seedBookFile,
   seedsFilePath
-} from "./chunk-YRNPTSCK.js";
+} from "./chunk-LIBHNGLT.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
@@ -100,7 +101,7 @@ import {
 import "./chunk-2PAD7BXK.js";
 import {
   localDayKey
-} from "./chunk-DMQ6LN2K.js";
+} from "./chunk-U6MFHXI6.js";
 import {
   PARTITIONS,
   activeUntilOf,
@@ -115,7 +116,7 @@ import {
   resolveProjectsTtlDays,
   statusOf,
   updateUserPolicy
-} from "./chunk-6MJ6YUYH.js";
+} from "./chunk-VTB5FOTT.js";
 import {
   dshHomeDir,
   initWorkspace,
@@ -1080,7 +1081,7 @@ function buildEndpoints(deps, isLive) {
     async "migrate.export"(p) {
       const passphrase = String(p.passphrase ?? "");
       if (!passphrase) return err("bad-request", "\u9700\u8981\u8BBE\u7F6E\u53E3\u4EE4");
-      const { collectMigrationEntries, encryptContainer } = await import("./migrate-VT4XMXSV.js");
+      const { collectMigrationEntries, encryptContainer } = await import("./migrate-SQD7TL6K.js");
       const { entries } = collectMigrationEntries(guard, paths);
       if (entries.length === 0) return err("bad-request", "\u6CA1\u6709\u53EF\u6253\u5305\u7684\u8BB0\u5FC6\u6587\u4EF6\uFF08data/ \u662F\u7A7A\u7684\uFF09");
       const out = path4.join(paths.exportsDir, `heartbeat-memory-${localDayKey()}.hbmig`);
@@ -1092,7 +1093,7 @@ function buildEndpoints(deps, isLive) {
       const passphrase = String(p.passphrase ?? "");
       const file = String(p.file ?? "");
       if (!passphrase || !file) return err("bad-request", "\u9700\u8981\u5BB9\u5668\u8DEF\u5F84\u4E0E\u53E3\u4EE4");
-      const { decryptContainer, applyMigrationEntries } = await import("./migrate-VT4XMXSV.js");
+      const { decryptContainer, applyMigrationEntries } = await import("./migrate-SQD7TL6K.js");
       let text;
       try {
         text = fs4.readFileSync(file, "utf8");
@@ -1813,6 +1814,13 @@ var BILI_SESSION_FILE = "bilibili-session.json";
 var BILI_STATE_FILE = "bilibili-source.json";
 var BILI_MIN_DURATION_SEC = 90;
 var BILI_MIN_WATCH_RATIO = 0.1;
+function observedAtFor(r) {
+  const sec = r.view_at;
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return void 0;
+  const ms = sec * 1e3;
+  if (!Number.isFinite(ms) || ms > Number.MAX_SAFE_INTEGER) return void 0;
+  return new Date(ms).toISOString();
+}
 var BILI_FINISHED_RATIO = 0.9;
 var BILI_TEXT_MAX_CHARS = 100;
 var BILI_DEDUPE_WINDOW_MS = 24 * 60 * 6e4;
@@ -1882,7 +1890,7 @@ function seedTextFor(r) {
     const duration = typeof r.duration === "number" ? r.duration : 0;
     const finished = progress < 0 || duration > 0 && progress >= duration * BILI_FINISHED_RATIO;
     if (finished) {
-      text = `\u4ED6\u521A\u770B\u5B8C\u300A${title}\u300B`;
+      text = `\u4ED6\u770B\u5B8C\u4E86\u300A${title}\u300B`;
     } else {
       const minute = Math.max(1, Math.ceil(progress / 60));
       text = `\u300A${title}\u300B\u4ED6\u770B\u5230\u7B2C ${minute} \u5206\u949F`;
@@ -2004,13 +2012,15 @@ async function runBilibiliSource(deps) {
       continue;
     }
     try {
+      const observedAt = observedAtFor(r);
       const added = addSeed(guard, poolFile, policy, {
         text,
         tag: "scene",
         source: "bilibili",
         category: "topic",
         noMerge: true,
-        ttlDaysOverride: BILI_SEED_TTL_DAYS
+        ttlDaysOverride: BILI_SEED_TTL_DAYS,
+        ...observedAt ? { observedAt } : {}
       }, now, audit2);
       fresh.push({ bvid, at: now });
       if (added.kind === "added") result.added = (result.added ?? 0) + 1;
@@ -2164,7 +2174,7 @@ function apply(ctx, config = {}) {
     guard,
     policy,
     agentPreset: config.agentPreset || "heartbeat",
-    extraTools: (config.extraTools ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+    extraTools: parseExtraTools(config.extraTools),
     presetRegistration: () => presetRegistration ?? Promise.resolve()
   };
   const performPersonFallbackRegister = (why) => {

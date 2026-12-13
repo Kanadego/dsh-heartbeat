@@ -15,6 +15,13 @@
 //     heartbeat main flow.
 //   - Material text never names a point in time ("不报精确时间点") and stays
 //     <= 100 chars; 《》 inside titles become （） so the 《》 wrapper nests.
+//   - 2026-12-13 (user feedback): the caption used to hardcode 「他刚看完」 — a
+//     lie, because the text is frozen at ingest while the pool keeps material
+//     up to 2 days, and view_at was never read. Now the caption carries NO
+//     time word; the ingest stamps seed.observedAt from view_at and the live
+//     freshness note is composed at package time (material.ts freshnessNote),
+//     so a stale seed says 「约 20 小时前」 instead of 「刚」. Absent view_at ->
+//     no note at all, and we never claim freshness we cannot prove.
 //   - Dedup: the same bvid does not enter the pool twice within 24h (module-
 //     owned small state file — the smallest-change option vs threading the set
 //     through the seeds pool).
@@ -58,11 +65,21 @@ export const BILI_STATE_FILE = 'bilibili-source.json';
 export const BILI_MIN_DURATION_SEC = 90;
 export const BILI_MIN_WATCH_RATIO = 0.1;
 
+/** Observation time from view_at (UNIX seconds -> ISO), or undefined when
+ *  the API did not give one. Exported for the pool ingest + unit tests. */
+export function observedAtFor(r: BiliRecord): string | undefined {
+  const sec = r.view_at;
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) return undefined;
+  const ms = sec * 1000;
+  if (!Number.isFinite(ms) || ms > Number.MAX_SAFE_INTEGER) return undefined;
+  return new Date(ms).toISOString();
+}
+
 /** Caption thresholds. */
 export const BILI_FINISHED_RATIO = 0.9;
 /**
  * Hard length cap for seed text. B站投稿标题上限 80 字符：最坏情况
- * 「他刚看完《」+80+「》」= 86、「《」+80+「》他看到第 99 分钟」= 92，
+ * 「他看完了《」+80+「》」= 86、「《」+80+「》他看到第 99 分钟」= 92，
  * 100 足以容纳单 P 的完整文案（短标题不会被腰斩，超出才截断兜底）。
  */
 export const BILI_TEXT_MAX_CHARS = 100;
@@ -146,6 +163,10 @@ export interface BiliRecord {
   show_title?: string;
   /** Seconds watched; < 0 or missing = unknown (research doc field notes). */
   progress?: number;
+  /** UNIX SECONDS when the user watched it (history/cursor returns it). The
+   *  source ignored this until 2026-12-13, which is exactly why 「他刚看完」
+   *  was fabricated. Missing/<=0 = unknown -> no observation time. */
+  view_at?: number;
   /** Total seconds. */
   duration?: number;
   history?: {
@@ -201,7 +222,10 @@ export function seedTextFor(r: BiliRecord): string | null {
     const finished = progress < 0
       || (duration > 0 && progress >= duration * BILI_FINISHED_RATIO);
     if (finished) {
-      text = `他刚看完《${title}》`; // progress unknown -> no mention of progress
+      // NO time word here (2026-12-13): the caption is frozen at ingest and
+      // the pool keeps it up to 2 days, so 「刚」 would be a claim we cannot
+      // honour. Freshness is attached live from observedAt instead.
+      text = `他看完了《${title}》`; // progress unknown -> no mention of progress
     } else {
       const minute = Math.max(1, Math.ceil(progress / 60));
       text = `《${title}》他看到第 ${minute} 分钟`;
@@ -395,6 +419,7 @@ export async function runBilibiliSource(deps: BiliDeps): Promise<BiliRunResult> 
       // and NOT shared with the wander 'browse' news. Defaults: confidence =
       // SEED_SOURCE_DEFAULT_CONFIDENCE.bilibili (0.4) via the pool's own
       // default; hard TTL via the per-seed override.
+      const observedAt = observedAtFor(r);
       const added = addSeed(guard, poolFile, policy, {
         text,
         tag: 'scene',
@@ -402,6 +427,7 @@ export async function runBilibiliSource(deps: BiliDeps): Promise<BiliRunResult> 
         category: 'topic',
         noMerge: true,
         ttlDaysOverride: BILI_SEED_TTL_DAYS,
+        ...(observedAt ? { observedAt } : {}),
       }, now, audit);
       fresh.push({ bvid, at: now });
       if (added.kind === 'added') result.added = (result.added ?? 0) + 1;

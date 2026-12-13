@@ -35,6 +35,13 @@ export interface Seed {
    *  hard-expires in 2 days regardless of the scene tag). Absent = the tag's
    *  policy TTL, which is the behaviour every pre-v2.2 row keeps. */
   ttlDaysOverride?: number;
+  /** When the underlying event actually happened (2026-12-13, bilibili
+   *  feedback): only sources that KNOW the moment set it — bilibili watch
+   *  history fills it from the API's view_at. Absent = unknown, and a prompt
+   *  that wants to say 「刚/今天」 must then say nothing about time at all.
+   *  The caption itself never carries a time word; the live note is composed
+   *  at package time from this field (material.ts freshnessNote). */
+  observedAt?: string;
   lastUsedAt: string | null;
   /** Fresh-evidence watermark: rule 1 spares seeds with evidence newer than last use. */
   lastEvidenceAt: string;

@@ -53,6 +53,42 @@ function shuffle<T>(items: T[], rand: () => number): T[] {
 const BILI_TOPIC_SOFT_CAP = 2;
 
 /**
+ * Live freshness note for a seed whose source KNOWS when the thing happened
+ * (2026-12-13, bilibili feedback): the caption text is frozen at ingest and
+ * the pool keeps material up to 2 days, so a caption saying 「刚看完」 turns
+ * into a lie the moment the seed sits in the pool. The note is composed where
+ * the package is assembled instead, from seed.observedAt.
+ *
+ * Unknown observation time -> empty string: we say nothing about time rather
+ * than guess. Anything older than a day degrades to whole days, which is all a
+ * 2-day-old seed can honestly claim.
+ */
+export function freshnessNote(observedAt: string | undefined, now: number): string {
+  if (!observedAt) return '';
+  const at = Date.parse(observedAt);
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return '';
+  const mins = Math.floor((now - at) / 60_000);
+  if (mins < 0) return ''; // clock skew / future stamp: claim nothing
+  if (mins < 5) return '（几分钟前）';
+  if (mins < 60) return `（约 ${mins} 分钟前）`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `（约 ${hours} 小时前）`;
+  return `（约 ${Math.floor(hours / 24)} 天前）`;
+}
+
+/**
+ * One line of the decision-round candidate list: "id: text（约 N 小时前）".
+ * Extracted from expression.ts (2026-12-13) so the freshness wiring itself is
+ * unit-testable — dropping the note at the call site used to be invisible.
+ */
+export function seedCandidateLine(
+  seed: { id: string; text: string; observedAt?: string },
+  now: number,
+): string {
+  return `${seed.id}: ${seed.text.slice(0, 50)}${freshnessNote(seed.observedAt, now)}`;
+}
+
+/**
  * Spec ③ (2026-09-18): the rumination candidate package is assembled by CODE,
  * one shot, before the rumination agent sees anything — it picks <=3 from it.
  *   - topic seeds: random 4 (freshness already handled by eviction/TTL), with

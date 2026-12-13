@@ -123,6 +123,7 @@ export {
   resetHomeSession,
   resetHomeAgent,
   buildEngineRoomAllowList,
+  parseExtraTools,
   pinEngineRoomTools,
   waitForVisibleTool,
   makeHomeSetup,

@@ -289,6 +289,8 @@ projects 分区仍保存项目画像条目，运行状态由 `projects-state.jso
 
 B 站源独立于心跳主循环，由 `BILI_FETCH_INTERVAL_MS` 控制为每两小时最多拉一次。它过滤不足 90 秒、直播间和进度低于 10% 的记录，同一视频 24 小时内不重复入池；素材有效期由 `BILI_SEED_TTL_DAYS` 控制为 2 天。登录态优先从加密存储读取，也允许通过 `sources.bilibili.cookieFile` 配置外部凭据文件。
 
+素材文案本身不带时间词（2026-12-13 修正）：入池文本固定为「他看完了《X》」或「《X》他看到第 N 分钟」，新鲜度由接口的 `view_at` 写成 `seed.observedAt`，再在组包时由 `freshnessNote` 算成「约 N 分钟／小时／天前」。素材可在池里躺满 2 天，所以固定写成「刚看完」等于凭模板断言，不是事实；`view_at` 缺失时不附加任何时间说明。
+
 周报由 `WEEKLY_INTERVAL_MS` 控制为七天滚动周期，首个可用的 weekly phase 建立锚点后一周生成首份。模型失败时回落到确定性模板，默认通过 `weekly.keepReports` 只保留最近三份；裁剪只在生成新周报后执行，降低保留值不会立即删除旧周报。
 
 状态栏只在投递会话渲染，分两条轨道：支持 `in-history` 能力的模型走 Track A（审计值 `system-prompt`），只显示稳定场景标签；其余走 Track B（审计值 `pre-step`），通过 `renderStatusText` 渲染备注，专注模式备注包含具体时间。时间注入仍只发生在 `step===1` 的用户回合，并受节流控制；子代理跳过。

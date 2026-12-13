@@ -2,7 +2,7 @@
 
 dsh-heartbeat 的完整版本历史，最新的在最上面。
 
-> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.5.x，并展开最新小版本 v2.5.0；更早的记录都收在这里。
+> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.5.x，并展开最新小版本 v2.5.1；更早的记录都收在这里。
 
 - 逐版独立的 release notes（v1.6.2 起）：[docs/releases/](docs/releases/README.md)
 - v1.4.x 及更早：见 [docs/releases/legacy-changelog.md](docs/releases/legacy-changelog.md)
@@ -18,14 +18,34 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 | 想调整快照保留天数 | 在用户策略文件 `settings/policy.json` 设置 `profile.retentionDays`；默认 30 天，面板暂无入口 |
 | 使用旧 DSH 宿主 | 画像工具会回退到全局注册并加正身会话校验；功能不缺失，但工具隔离粒度依赖宿主能力 |
 
-**当前兼容范围**：插件 v2.5.0，Node >=22.19.0，DSH peer ^0.2.2-rc.1 || ^0.2.3-0。
+**当前兼容范围**：插件 v2.5.1，Node >=22.19.0，DSH peer ^0.2.2-rc.1 || ^0.2.3-0。
 
-**日期与证据**：v2.5.0 文档更新于 2026-12-10；release commit 与 tag 待发版。
+**日期与证据**：v2.5.1 文档更新于 2026-12-13；release commit 与 tag 待发版。
 
 ---
 
 <details open>
 <summary><b>v2.5.x</b></summary>
+
+### v2.5.1 · 2026-12-13（默认安装报账工具不可用 · B 站素材时间口径）
+
+#### 用户可感知的变化
+
+- 默认安装下心跳不再每跳都被记成「没开口」：引擎室工具白名单补齐报账工具，报账文件恢复写入，投递统计回到真实状态。
+- B 站视频素材不再固定写「刚看完」：按接口给的观看时间标出「（几分钟前）/（约 N 小时前）/（约 N 天前）」，接口没给时间就什么都不写。
+
+#### 行为变化
+
+- 素材文案去掉硬编码的时间词；观看时间戳落成 `seed.observedAt`，组包时才由 `freshnessNote` 算年龄，超过 24 小时按天计。
+- `extraTools` 解析从入口内联字符串切分改为 `parseExtraTools`：逗号分隔、去空白、丢空项。
+
+#### Agent 可见的变化
+
+- 决策轮候选行与投递素材正文都会带尾部时间括号；没有时间戳时两处都不带括号。
+
+#### 文档
+
+- [README](README.md) · [使用指南](USAGE-GUIDE.md) · [设计与维护手册](DESIGN.md)
 
 ### v2.5.0 · 2026-12-10（进行中项目生命周期 · 沟通偏好适配 · 调度与持久化可靠性）
 

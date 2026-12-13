@@ -65,7 +65,7 @@
 - Cordis 入口：`name="heartbeat"`，模块级 `inject=["agents"]`；`settings`、`tools`、`connection`、`agentPresets` 延迟挂载。
 - 数据目录优先级：`HEARTBEAT_DATA_DIR` > `config.dataDir` > `$DSH_HOME/heartbeat-data`；`DSH_HOME` 未设置时回退 `~/.dsh`；显式目录不自动搬迁；旧包内数据搬迁失败时会暂时继续使用原目录。
 - 插件声明 7 个模型工具：日常会话 5 个（`ledger`、`corrections`、`seed_report`、`notepad`、`excerpt`），引擎室 2 个（`person_write`、`person_read`）；实际注册受开关、宿主能力和会话作用域影响。
-- 引擎室基础白名单：`web_search` + 实际存在的 `compress` / `decompress` / `acp_status` + `extraTools`；person 工具靠作用域注册豁免白名单。
+- 引擎室基础白名单：`web_search` + 实际存在的 `compress` / `decompress` / `acp_status` / `seed_report` + `extraTools`；person 工具靠作用域注册豁免白名单。提示词里硬要求调用的工具必须在这份名单里（`tests/engine-room-allowlist.test.ts` 守着；`seed_report` 曾因漏改导致默认安装每跳都算未投递，issue #16）。
 - RPC：`POST /api/heartbeat`，33 个端点；宿主闸门缺失时只开 `status`、`config.get`、`sessions.list`、`bindings.get`、`weekly.list`。
 - 会话绑定：`bindings.json` 的 `observe` / `deliver` 两个 flag 独立；`bindings.autoObserve` 打开后，用户真实发言的会话自动加入观察（只观察不投递），全表最多一条 `auto: true` 行，焦点移动释放上一条；手动解绑写 `autoExcluded` 挡住回加；开关关闭释放自动行，`deliver: true` 的行只摘观察。
 - CLI：18 个一级子命令；入口 `node dist/cli/index.js <command>`。

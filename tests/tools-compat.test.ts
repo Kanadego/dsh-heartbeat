@@ -181,11 +181,14 @@ test('名字口径与 rc5 改造前逐字一致：缺 name 的条目落空串、
 test('接线 1：a3 形状取出的名字喂 buildEngineRoomAllowList，ENGINE_ROOM_EXTRA_TOOLS 全部回归', () => {
   // 真要出现 web_search 得靠 preset 行（这里只验 allow 名单本身）；
   // a3 上改造前 schemas 不存在 → names=[] → allow 只剩 web_search。
+  // issue #16: a default install ALSO has seed_report globally; the fake host
+  // must expose every tool the allow list is expected to carry.
   const { tools } = a3Tools([
     { name: 'corrections' },
     { name: 'compress' },
     { name: 'decompress' },
     { name: 'acp_status' },
+    { name: 'seed_report' },
   ]);
   const names = listVisibleToolNames(tools);
   const allow = buildEngineRoomAllowList(names, []);
@@ -198,7 +201,7 @@ test('接线 1：a3 形状取出的名字喂 buildEngineRoomAllowList，ENGINE_R
 });
 
 test('接线 1（补）：rc5 形状走同一条 allow 名单，结果与 a3 一致', () => {
-  const { tools } = rc5Tools([{ name: 'compress' }, { name: 'decompress' }, { name: 'acp_status' }]);
+  const { tools } = rc5Tools([{ name: 'compress' }, { name: 'decompress' }, { name: 'acp_status' }, { name: 'seed_report' }]);
   assert.deepEqual(
     buildEngineRoomAllowList(listVisibleToolNames(tools), []),
     ['web_search', ...ENGINE_ROOM_EXTRA_TOOLS],
@@ -270,6 +273,7 @@ test('接线 1（实现行 pinEngineRoomTools）：a3 形状的 getAll 列表真
           { name: 'compress' },
           { name: 'decompress' },
           { name: 'acp_status' },
+          { name: 'seed_report' },
           { name: 'ledger' },
         ],
         register(_d: unknown) { return () => {}; },
@@ -285,9 +289,9 @@ test('接线 1（实现行 pinEngineRoomTools）：a3 形状的 getAll 列表真
     [{ allow: ['web_search', ...ENGINE_ROOM_EXTRA_TOOLS] }],
     'a3 上 allow 名单不许退化成只有 web_search（断裂 1）',
   );
-  assert.ok(notes.includes('restrict=ok allow=web_search|compress|decompress|acp_status'), 'notes: ' + notes.join(' | '));
+  assert.ok(notes.includes('restrict=ok allow=web_search|compress|decompress|acp_status|seed_report'), 'notes: ' + notes.join(' | '));
   assert.ok(
-    notes.includes('visibleGlobal=acp_status,compress,decompress,ledger,web_search'),
+    notes.includes('visibleGlobal=acp_status,compress,decompress,ledger,seed_report,web_search'),
     'visibleGlobal 口径不变（无 scope = 全局视图，排序后拼接）：' + notes.join(' | '),
   );
 });
@@ -308,13 +312,13 @@ test('接线 1（实现行 pinEngineRoomTools）：rc5 形状仍然走 schemas�
 
 /** makeHomeSetup 的假宿主：tools 服务按给定形状提供，agentPresets.mount 恒成功，
  *  logger 把 'tool policy' 那一行收下来当断言sink。 */
-async function runHomeSetup(tools: unknown): Promise<string[]> {
+async function runHomeSetup(tools: unknown, extraTools?: string[]): Promise<string[]> {
   const policyLines: string[] = [];
   const agentCtx = {
     get: (name: string) => (name === 'agentPresets' ? { mount: async () => ({ id: 'heartbeat' }) } : name === 'tools' ? tools : undefined),
   };
   const deps = {
-    extraTools: undefined,
+    extraTools,
     agentPreset: 'heartbeat',
     ctx: {
       logger: {
@@ -328,7 +332,10 @@ async function runHomeSetup(tools: unknown): Promise<string[]> {
 }
 
 test('接线 2（实现行 wait 块）：a3 形状记 toolsReady=compat，且 restrict 仍拿到完整 allow 名单', async () => {
-  const a3 = a3Tools([{ name: 'web_search' }, { name: 'compress' }, { name: 'decompress' }, { name: 'acp_status' }]);
+  // issue #16: seed_report is a GLOBAL tool in a default install (the bug was
+  // the allow list, not the registration) — the fake host must expose it too,
+  // or this case would assert the broken combination as correct.
+  const a3 = a3Tools([{ name: 'web_search' }, { name: 'compress' }, { name: 'decompress' }, { name: 'acp_status' }, { name: 'seed_report' }]);
   const restrictCalls: { allow: string[] }[] = [];
   const tools = {
     ...a3.tools,
@@ -343,6 +350,22 @@ test('接线 2（实现行 wait 块）：a3 形状记 toolsReady=compat，且 re
   );
   assert.ok(!policy.includes('toolsReady=no-api'), 'a3 有 getAll，不许判 no-api：' + policy);
   assert.deepEqual(restrictCalls, [{ allow: ['web_search', ...ENGINE_ROOM_EXTRA_TOOLS] }], 'policy: ' + policy);
+});
+
+test('G-extra-1 makeHomeSetup 把 deps.extraTools 真的传进 restrict 的 allow 名单', async () => {
+  // 这条补的是装配链的上半截：G-a2-6 只证明 pinEngineRoomTools 认得 extraTools，
+  // 没人证明 makeHomeSetup 会把它递下去——把 deps.extraTools 换成 [] 也全绿过。
+  const a3 = a3Tools([{ name: 'web_search' }, { name: 'notepad' }, { name: 'seed_report' }]);
+  const restrictCalls: { allow: string[] }[] = [];
+  const tools = {
+    ...a3.tools,
+    restrict: (filter: { allow: string[] }) => { restrictCalls.push(filter); return undefined; },
+  };
+  const policy = (await runHomeSetup(tools, ['notepad'])).join(' | ');
+  // globals only carry web_search / notepad / seed_report, so compress /
+  // decompress / acp_status stay out (presence-gated) while the config extra
+  // and the prompt-required reporter both land.
+  assert.deepEqual(restrictCalls, [{ allow: ['web_search', 'seed_report', 'notepad'] }], 'policy: ' + policy);
 });
 
 test('接线 2（实现行 wait 块）：rc5 形状的 toolsReady 文案逐字不变（ok(ms) / timeout(ms saw=...)）', async () => {

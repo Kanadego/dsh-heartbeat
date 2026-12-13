@@ -153,6 +153,16 @@ function defaultAgentOptions(ctx: OrchestratorDeps['ctx']): Record<string, unkno
 /** Pure allow-list builder (unit-tested): web_search first, then known
  * compression tools, then config-requested extras — all only if actually
  * present in the global layer, deduped, order-stable. */
+/**
+ * Composition-entry `extraTools` (a comma-separated string in the patch row)
+ * -> the array the allow list consumes. Extracted from index.ts (2026-12-13)
+ * so the splitting rules are unit-testable: an empty entry, stray spaces and a
+ * missing config must all degrade to "no extras", never to a tool named "".
+ */
+export function parseExtraTools(raw: string | undefined | null): string[] {
+  return (raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
 export function buildEngineRoomAllowList(globalNames: string[], configExtras: string[] = []): string[] {
   const global = new Set(globalNames);
   const allow = ['web_search'];

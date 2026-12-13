@@ -18,7 +18,7 @@ import { deepMerge } from './config/schema.js';
 import { setRuntime, getRuntime, getCurrentDeliveryId } from './core/runtime.js';
 import { registerAutoBinding } from './core/auto-bind.js';
 import { releaseFocusBindings } from './core/bindings.js';
-import { startOrchestrator, applyHeartbeatInterval, homeSessionId, detachEngineRoomPersonTools, type OrchestratorDeps } from './core/orchestrator.js';
+import { startOrchestrator, applyHeartbeatInterval, homeSessionId, detachEngineRoomPersonTools, parseExtraTools, type OrchestratorDeps } from './core/orchestrator.js';
 import type { HostSession } from './core/orchestrator.js';
 import { checkDeliverySession, type DeliverySessionVerdict } from './core/session-gate.js';
 import { installHeartbeatRpc } from './rpc.js';
@@ -266,7 +266,7 @@ export function apply(ctx: OrchestratorDeps['ctx'] & {
   const deps: OrchestratorDeps = {
     ctx, paths, guard, policy,
     agentPreset: config.agentPreset || 'heartbeat',
-    extraTools: (config.extraTools ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+    extraTools: parseExtraTools(config.extraTools),
     presetRegistration: () => presetRegistration ?? Promise.resolve(),
   };
 

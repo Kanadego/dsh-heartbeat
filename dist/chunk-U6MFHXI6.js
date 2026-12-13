@@ -12,7 +12,7 @@ import {
   saveProjectsState,
   snapshotFilePath,
   tryProfileWriteLock
-} from "./chunk-6MJ6YUYH.js";
+} from "./chunk-VTB5FOTT.js";
 import {
   saveJson
 } from "./chunk-NIZMKK7U.js";
@@ -211,4 +211,4 @@ export {
   pruneSnapshots,
   snapshotIfDue
 };
-//# sourceMappingURL=chunk-DMQ6LN2K.js.map
+//# sourceMappingURL=chunk-U6MFHXI6.js.map

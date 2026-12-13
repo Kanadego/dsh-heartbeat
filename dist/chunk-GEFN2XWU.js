@@ -32,7 +32,7 @@ import {
   sendWeeklyReadyHint,
   surfaceSeed,
   weeklyDue
-} from "./chunk-YRNPTSCK.js";
+} from "./chunk-LIBHNGLT.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
@@ -53,7 +53,7 @@ import {
   localDayKey,
   minutesOfDay,
   snapshotIfDue
-} from "./chunk-DMQ6LN2K.js";
+} from "./chunk-U6MFHXI6.js";
 import {
   MAX_TOUCHES_PER_RUN,
   PARTITIONS,
@@ -78,7 +78,7 @@ import {
   readJournalTexts,
   runDeterministicAging,
   syncProjectsState
-} from "./chunk-6MJ6YUYH.js";
+} from "./chunk-VTB5FOTT.js";
 import {
   FileLockTimeoutError,
   decryptFile,
@@ -302,6 +302,21 @@ function shuffle(items, rand) {
   return out;
 }
 var BILI_TOPIC_SOFT_CAP = 2;
+function freshnessNote(observedAt, now) {
+  if (!observedAt) return "";
+  const at = Date.parse(observedAt);
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return "";
+  const mins = Math.floor((now - at) / 6e4);
+  if (mins < 0) return "";
+  if (mins < 5) return "\uFF08\u51E0\u5206\u949F\u524D\uFF09";
+  if (mins < 60) return `\uFF08\u7EA6 ${mins} \u5206\u949F\u524D\uFF09`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `\uFF08\u7EA6 ${hours} \u5C0F\u65F6\u524D\uFF09`;
+  return `\uFF08\u7EA6 ${Math.floor(hours / 24)} \u5929\u524D\uFF09`;
+}
+function seedCandidateLine(seed, now) {
+  return `${seed.id}: ${seed.text.slice(0, 50)}${freshnessNote(seed.observedAt, now)}`;
+}
 function assembleCandidates(seeds, opts = {}) {
   const rand = opts.rand ?? Math.random;
   const cat = (s) => s.category ?? "topic";
@@ -1605,7 +1620,7 @@ function createProfileTools(deps) {
 }
 
 // src/core/orchestrator/home/person-tools.ts
-var ENGINE_ROOM_EXTRA_TOOLS = ["compress", "decompress", "acp_status"];
+var ENGINE_ROOM_EXTRA_TOOLS = ["compress", "decompress", "acp_status", "seed_report"];
 var personToolDisposer = null;
 function detachEngineRoomPersonTools() {
   const d = personToolDisposer;
@@ -1865,6 +1880,9 @@ function defaultAgentOptions(ctx) {
     ctx.logger.warn("heartbeat: agentDefaultModel unavailable (%s)", String(e).slice(0, 120));
   }
   return void 0;
+}
+function parseExtraTools(raw) {
+  return (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 }
 function buildEngineRoomAllowList(globalNames, configExtras = []) {
   const global = new Set(globalNames);
@@ -4062,7 +4080,7 @@ async function expressionPhases(bc) {
   const digest = buildDigest(guard, paths, policy, { windowClass: decision.window.cls });
   const visionAgent = bc.agent;
   const runScreenVision = async () => {
-    const { describeScreenVision } = await import("./vision-VY3IH6LP.js");
+    const { describeScreenVision } = await import("./vision-TOTNTCHB.js");
     const screenVision = await describeScreenVision(guard, paths, {
       moduleUrl: import.meta.url,
       signal: bc.signal,
@@ -4120,7 +4138,7 @@ async function expressionPhases(bc) {
     return;
   }
   const screen = await runScreenVision();
-  const seedsTop = offered.map((s) => `${s.id}: ${s.text.slice(0, 50)}`).join("\n");
+  const seedsTop = offered.map((s) => seedCandidateLine(s, now)).join("\n");
   const staleLedger = scanPending(guard, ledgerFilePath(paths.dataDir), now).slice(0, 5).map((e) => `- ${e.text}\uFF08${e.date}\uFF09`).join("\n");
   let recentLedgerDone = null;
   let ledgerHintPlan = null;
@@ -4271,7 +4289,7 @@ async function expressionPhases(bc) {
   const materials = [];
   for (const s of kept) {
     if (seedIds.includes(s.id)) {
-      materials.push({ id: s.id, text: s.text, used: s.used });
+      materials.push({ id: s.id, text: s.text + freshnessNote(s.observedAt, now), used: s.used });
       if (materials.length >= 3) break;
     }
   }
@@ -5128,6 +5146,7 @@ export {
   markHomeRotateIfOverflow,
   resetHomeSession,
   resetHomeAgent,
+  parseExtraTools,
   buildEngineRoomAllowList,
   pinEngineRoomTools,
   waitForVisibleTool,
@@ -5164,4 +5183,4 @@ export {
   runIntervalTick,
   startOrchestrator
 };
-//# sourceMappingURL=chunk-75TWHAMI.js.map
+//# sourceMappingURL=chunk-GEFN2XWU.js.map

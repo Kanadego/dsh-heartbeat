@@ -21,6 +21,7 @@ import {
   parseSessdata,
   pruneBvids,
   runBilibiliSource,
+  observedAtFor,
   sanitizeTitle,
   seedTextFor,
   shouldDropRecord,
@@ -200,7 +201,7 @@ test('filter 3: progress/duration < 0.1 -> dropped', async () => {
 
 test('progress < 0 boundary: unknown progress passes and the caption never mentions it', async () => {
   assert.equal(shouldDropRecord({ title: 'x', duration: 600, progress: -1, history: { bvid: 'BV1', business: 'archive' } }), null);
-  assert.equal(seedTextFor({ title: '某深度视频', duration: 600, progress: -1 }), '他刚看完《某深度视频》');
+  assert.equal(seedTextFor({ title: '某深度视频', duration: 600, progress: -1 }), '他看完了《某深度视频》');
   assert.equal(/分钟/.test(seedTextFor({ title: '某深度视频', duration: 600, progress: -1 }) ?? ''), false);
 });
 
@@ -208,7 +209,7 @@ test('progress < 0 boundary: unknown progress passes and the caption never menti
 
 test('captions: finished / mid / pgc, each <= 100 chars', () => {
   // 看完: progress >= duration * 0.9
-  assert.equal(seedTextFor({ title: '深海纪录片', duration: 600, progress: 570 }), '他刚看完《深海纪录片》');
+  assert.equal(seedTextFor({ title: '深海纪录片', duration: 600, progress: 570 }), '他看完了《深海纪录片》');
   // 中途: 0 < progress < duration * 0.9 -> 第 N 分钟
   assert.equal(seedTextFor({ title: '深海纪录片', duration: 600, progress: 65 }), '《深海纪录片》他看到第 2 分钟');
   // 番剧影视 (pgc): 在追《标题》· 分P标题（有分P才带）
@@ -242,6 +243,38 @@ test('pgc record with a nested title round-trips through the wrapper', () => {
   const text = seedTextFor({ title: '《三体》剧集', duration: 1400, progress: 1400, history: { bvid: 'BV3', business: 'pgc' } });
   assert.equal(text, '他在追《（三体）剧集》');
   assert.equal((text ?? '').match(/《/g)?.length, 1); // only OUR wrapper remains
+});
+
+// ── observation time (2026-12-13: 「刚」 was a hardcoded lie) ─────────────
+
+test('caption carries NO time word; freshness is stamped separately from view_at', () => {
+  const finished = seedTextFor({ title: '深海纪录片', duration: 600, progress: 600, view_at: 1_700_000_000 });
+  assert.equal(finished, '他看完了《深海纪录片》');
+  assert.equal(/刚|今天|昨天|分钟前/.test(finished!), false);
+});
+
+test('observedAtFor: view_at (UNIX seconds) -> ISO; missing / non-positive / NaN -> undefined', () => {
+  assert.equal(observedAtFor({ view_at: 1_700_000_000 }), new Date(1_700_000_000_000).toISOString());
+  assert.equal(observedAtFor({}), undefined);
+  assert.equal(observedAtFor({ view_at: 0 }), undefined);
+  assert.equal(observedAtFor({ view_at: -5 }), undefined);
+  assert.equal(observedAtFor({ view_at: Number.NaN }), undefined);
+});
+
+test('ingest stamps seed.observedAt from view_at so the package can say how old it is', async () => {
+  saveJson(guard, path.join(workspace().dataDir, BILI_SESSION_FILE), { sessdata: 'vaulttok', savedAt: now });
+  const viewAt = Math.floor(now / 1000) - 3 * 3600;
+  await run(fakeFetch(0, [rec({ title: '三小时前看的', bvid: 'BV1va', view_at: viewAt })]));
+  const seed = activeSeeds(loadPool(guard, seedsFilePath(workspace().dataDir)))[0]!;
+  assert.equal(seed.observedAt, new Date(viewAt * 1000).toISOString());
+  assert.equal(/刚/.test(seed.text), false);
+});
+
+test('a record without view_at leaves observedAt absent (we claim no freshness)', async () => {
+  saveJson(guard, path.join(workspace().dataDir, BILI_SESSION_FILE), { sessdata: 'vaulttok', savedAt: now });
+  await run(fakeFetch(0, [rec({ title: '没有 view_at 的视频', bvid: 'BV1nv' })]));
+  const seed = activeSeeds(loadPool(guard, seedsFilePath(workspace().dataDir)))[0]!;
+  assert.equal(seed.observedAt, undefined);
 });
 
 // ── 24h bvid dedupe ──────────────────────────────────────────────────────
