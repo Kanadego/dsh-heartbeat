@@ -2,7 +2,7 @@
 
 dsh-heartbeat 的完整版本历史，最新的在最上面。
 
-> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.5.x，并展开最新小版本 v2.5.1；更早的记录都收在这里。
+> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.5.x，并展开最新小版本 v2.5.2；更早的记录都收在这里。
 
 - 逐版独立的 release notes（v1.6.2 起）：[docs/releases/](docs/releases/README.md)
 - v1.4.x 及更早：见 [docs/releases/legacy-changelog.md](docs/releases/legacy-changelog.md)
@@ -18,7 +18,7 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 | 想调整快照保留天数 | 在用户策略文件 `settings/policy.json` 设置 `profile.retentionDays`；默认 30 天，面板暂无入口 |
 | 使用旧 DSH 宿主 | 画像工具会回退到全局注册并加正身会话校验；功能不缺失，但工具隔离粒度依赖宿主能力 |
 
-**当前兼容范围**：插件 v2.5.1，Node >=22.19.0，DSH peer ^0.2.2-rc.1 || ^0.2.3-0。
+**当前兼容范围**：插件 v2.5.2，Node >=22.19.0，DSH peer ^0.2.2-rc.1 || ^0.2.3-0 || ^0.3.0-rc.1。
 
 **日期与证据**：v2.5.1 文档更新于 2026-12-13；release commit 与 tag 待发版。
 
@@ -26,6 +26,12 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 
 <details open>
 <summary><b>v2.5.x</b></summary>
+
+### v2.5.2 · 2026-12-14（宿主兼容范围扩展至 DSH 0.3.0 预发布系列）
+
+#### 行为变化
+
+- peerDependencies 兼容范围加入 `^0.3.0-rc.1`，适配 DSH 0.3.0-rc.2。
 
 ### v2.5.1 · 2026-12-13（默认安装报账工具不可用 · B 站素材时间口径）
 
