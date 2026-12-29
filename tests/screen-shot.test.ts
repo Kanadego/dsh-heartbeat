@@ -189,3 +189,19 @@ test('HB-15 (B): dropStaleShot burns the image and its stamp', () => {
   assert.equal(readScreenStamp(paths), '', 'its stamp is gone too');
   assert.equal(shotIsCurrent(guard, paths), false);
 });
+
+test('issue #18: shotIsCurrent and unlockShot refuse stale screenshots when now is supplied', () => {
+  const paths = workspace();
+  const capturedMs = Date.parse(AT);
+  writeShot(AT, AT);
+  // Within 30 min window: fresh
+  assert.equal(shotIsCurrent(guard, paths, capturedMs + 5 * 60_000), true);
+  const freshView = unlockShot(guard, paths, capturedMs + 5 * 60_000);
+  assert.ok(freshView);
+  burnUnlocked(guard, freshView as string);
+  // Older than 30 min: refused as stale
+  assert.equal(shotIsCurrent(guard, paths, capturedMs + 31 * 60_000), false);
+  assert.equal(unlockShot(guard, paths, capturedMs + 31 * 60_000), null);
+  // Far in the future (>60s clock skew): refused
+  assert.equal(shotIsCurrent(guard, paths, capturedMs - 120_000), false);
+});

@@ -420,6 +420,7 @@ export async function runBilibiliSource(deps: BiliDeps): Promise<BiliRunResult> 
       // SEED_SOURCE_DEFAULT_CONFIDENCE.bilibili (0.4) via the pool's own
       // default; hard TTL via the per-seed override.
       const observedAt = observedAtFor(r);
+      const cleanBvid = bvid.trim();
       const added = addSeed(guard, poolFile, policy, {
         text,
         tag: 'scene',
@@ -428,6 +429,7 @@ export async function runBilibiliSource(deps: BiliDeps): Promise<BiliRunResult> 
         noMerge: true,
         ttlDaysOverride: BILI_SEED_TTL_DAYS,
         ...(observedAt ? { observedAt } : {}),
+        ...(cleanBvid ? { bvid: cleanBvid } : {}),
       }, now, audit);
       fresh.push({ bvid, at: now });
       if (added.kind === 'added') result.added = (result.added ?? 0) + 1;

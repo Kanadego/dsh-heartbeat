@@ -190,6 +190,7 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
     const screenVision = await describeScreenVision(guard, paths, {
       moduleUrl: import.meta.url,
       signal: bc.signal,
+      now: Date.now(),
       // Settings-page / composition `visionEngine` (v2.2.1-native.1): '' follows
       // data/settings/vision.json, then the built-in default (auto).
       configuredEngine: getRuntime().flags.visionEngine(),
@@ -472,7 +473,12 @@ export async function expressionPhases(bc: BeatContext): Promise<void> {
   const materials: MaterialInput[] = [];
   for (const s of kept) {
     if (seedIds.includes(s.id)) {
-      materials.push({ id: s.id, text: s.text + freshnessNote(s.observedAt, now), used: s.used });
+      materials.push({
+        id: s.id,
+        text: s.text + freshnessNote(s.observedAt, now),
+        used: s.used,
+        ...(s.bvid ? { bvid: s.bvid } : {}),
+      });
       if (materials.length >= 3) break;
     }
   }

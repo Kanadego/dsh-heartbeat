@@ -20,6 +20,8 @@ export interface MaterialInput {
   id: string;
   text: string;
   used: number;
+  /** Optional Bilibili BV id (issue #17), rendered beside the material line. */
+  bvid?: string;
 }
 
 /** Minimal shape assembleCandidates needs (Seed satisfies this). */
@@ -76,16 +78,22 @@ export function freshnessNote(observedAt: string | undefined, now: number): stri
   return `（约 ${Math.floor(hours / 24)} 天前）`;
 }
 
+/** Issue #17: optional BV id suffix kept outside caption truncation. */
+export function bvidNote(bvid: string | undefined): string {
+  const clean = typeof bvid === 'string' ? bvid.trim() : '';
+  return clean ? `（${clean}）` : '';
+}
+
 /**
- * One line of the decision-round candidate list: "id: text（约 N 小时前）".
+ * One line of the decision-round candidate list: "id: text（BV...）（约 N 小时前）".
  * Extracted from expression.ts (2026-12-13) so the freshness wiring itself is
  * unit-testable — dropping the note at the call site used to be invisible.
  */
 export function seedCandidateLine(
-  seed: { id: string; text: string; observedAt?: string },
+  seed: { id: string; text: string; observedAt?: string; bvid?: string },
   now: number,
 ): string {
-  return `${seed.id}: ${seed.text.slice(0, 50)}${freshnessNote(seed.observedAt, now)}`;
+  return `${seed.id}: ${seed.text.slice(0, 50)}${bvidNote(seed.bvid)}${freshnessNote(seed.observedAt, now)}`;
 }
 
 /**
@@ -222,7 +230,7 @@ export function isSilenceOnlyText(raw: string): boolean {
 /** ② each material as ONE sentence prefixed by its id — the persona reports
  * usage by id (seed_report), so the id must be visible in the package. */
 export function materialLines(materials: MaterialInput[]): string[] {
-  return materials.map((m) => `- [${m.id}] ${m.text.trim()}`);
+  return materials.map((m) => `- [${m.id}] ${m.text.trim()}${bvidNote(m.bvid)}`);
 }
 
 export interface NotepadDigest {

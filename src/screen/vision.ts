@@ -280,6 +280,8 @@ export async function describeScreenShot(
     /** Batch 7: active-project weak-context line (already derived). Merged
      *  into ModLens's `--prompt` as an extra focus — see modlensFocusPrompt. */
     projectContext?: string | null;
+    /** Issue #18: current epoch ms for screenshot freshness check. */
+    now?: number;
   },
 ): Promise<ScreenVision> {
   const mainJs = opts.mainPath ?? resolveModlensMain(opts.moduleUrl);
@@ -313,7 +315,7 @@ export async function describeScreenShot(
   const settings = opts.settings ?? readVisionSettings(guard, paths);
   const provider = opts.provider ?? settings.provider ?? DEFAULT_VISION_PROVIDER;
   try {
-    shot = unlockShot(guard, paths);
+    shot = unlockShot(guard, paths, opts.now);
     if (!shot) return modlensFailure('no screenshot this beat');
     const args = [
       mainJs,
@@ -541,6 +543,8 @@ export async function describeScreenShotNative(
     /** Batch 7: active-project weak-context line (already derived); appended
      *  after the base prompt, never substituted for it. */
     projectContext?: string | null;
+    /** Issue #18: current epoch ms for screenshot freshness check. */
+    now?: number;
   },
 ): Promise<ScreenVision> {
   const settings = opts.settings ?? readVisionSettings(guard, paths);
@@ -548,7 +552,7 @@ export async function describeScreenShotNative(
   const timeoutMs = opts.timeoutMs ?? VISION_TIMEOUT_MS;
   let shot: string | null = null;
   try {
-    shot = unlockShot(guard, paths);
+    shot = unlockShot(guard, paths, opts.now);
     if (!shot) return { ok: false, summary: null, error: 'no screenshot this beat', engine: 'native' };
     const raw = await opts.turn(shot, prompt, {
       timeoutMs,
@@ -617,6 +621,8 @@ export async function describeScreenVision(
      *  the profile's projects partition; explicit `null` = no line even when a
      *  project is active. */
     projectContext?: string | null;
+    /** Issue #18: current epoch ms for screenshot freshness check. */
+    now?: number;
   },
 ): Promise<ScreenVision> {
   const settings = opts.settings ?? readVisionSettings(guard, paths);
@@ -663,6 +669,7 @@ export async function describeScreenVision(
       settings,
       signal: opts.signal,
       projectContext: projectContext(),
+      ...(opts.now === undefined ? {} : { now: opts.now }),
     });
     // a4 ⑤: a SUCCESS on a dead signal is still a cancellation — the native
     // engine discards its result at the router's abort check before returning;
@@ -690,6 +697,7 @@ export async function describeScreenVision(
       settings,
       signal: opts.signal,
       projectContext: projectContext(),
+      ...(opts.now === undefined ? {} : { now: opts.now }),
     })
     : { ok: false, summary: null, error: 'native vision unavailable', engine: 'native' };
   // N18 (rework 中2): an aborted beat must never book a vision failure — this

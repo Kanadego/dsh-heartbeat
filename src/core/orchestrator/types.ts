@@ -79,6 +79,11 @@ export interface HostAgent {
    * built-in `deployment:persona` (`... powered by the {{model}} model ...`)
    * interpolates, so it must never be empty. */
   options?: { provider?: string; model?: string; reasoningEffort?: string };
+  /** DSH 0.3+: live model selection recorded on the session (overrides options
+   *  when the user switched models after creation). */
+  modelSelection?: {
+    current?(): { provider?: string; model?: string; reasoningEffort?: string } | undefined;
+  };
   followup(message: unknown): unknown;
   whenIdle(): Promise<void>;
 }
@@ -98,11 +103,25 @@ export interface HostImageAttachmentStore {
   saveImage(input: { data: Uint8Array; mediaType: 'image/jpeg'; name?: string }): Promise<unknown>;
 }
 
-/** Structural face of `ctx.llm`'s model resolution — only the modality probe.
- *  `signal` (N6) is forwarded so the probe can share the beat's cancellation:
- *  a host that ignores the extra argument is unaffected. */
+/** Minimal chunk shape consumed by stateless native vision (`ctx.llm.stream`). */
+export interface HostLlmStreamChunk {
+  type: string;
+  text?: string;
+  block?: { type?: string; text?: string };
+  reason?: { kind?: string; failure?: { message?: string; code?: string } };
+}
+
+/** Structural face of `ctx.llm` — modality probe plus optional stateless
+ *  streaming (`stream`) for one-shot vision calls that do not touch the home
+ *  session history (issue #18). */
 export interface HostModelInfoSource {
   resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<{ inputModalities?: readonly string[] } | undefined>;
+  stream?(options: {
+    provider: string;
+    model: string;
+    messages: { role: 'user'; content: readonly unknown[] }[];
+    signal?: AbortSignal;
+  }): AsyncIterable<HostLlmStreamChunk>;
 }
 
 export interface TimeoutOpts {

@@ -32,7 +32,7 @@ import {
   sendWeeklyReadyHint,
   surfaceSeed,
   weeklyDue
-} from "./chunk-LIBHNGLT.js";
+} from "./chunk-VVYJLLRJ.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
@@ -314,8 +314,12 @@ function freshnessNote(observedAt, now) {
   if (hours < 24) return `\uFF08\u7EA6 ${hours} \u5C0F\u65F6\u524D\uFF09`;
   return `\uFF08\u7EA6 ${Math.floor(hours / 24)} \u5929\u524D\uFF09`;
 }
+function bvidNote(bvid) {
+  const clean2 = typeof bvid === "string" ? bvid.trim() : "";
+  return clean2 ? `\uFF08${clean2}\uFF09` : "";
+}
 function seedCandidateLine(seed, now) {
-  return `${seed.id}: ${seed.text.slice(0, 50)}${freshnessNote(seed.observedAt, now)}`;
+  return `${seed.id}: ${seed.text.slice(0, 50)}${bvidNote(seed.bvid)}${freshnessNote(seed.observedAt, now)}`;
 }
 function assembleCandidates(seeds, opts = {}) {
   const rand = opts.rand ?? Math.random;
@@ -377,7 +381,7 @@ function isSilenceOnlyText(raw) {
   return lines.length > 0 && lines.every((l) => stripWrappers(l) === SILENCE_TEXT);
 }
 function materialLines(materials) {
-  return materials.map((m) => `- [${m.id}] ${m.text.trim()}`);
+  return materials.map((m) => `- [${m.id}] ${m.text.trim()}${bvidNote(m.bvid)}`);
 }
 function fmtAgo(minutes) {
   if (minutes < 1) return "\u4E0D\u5230 1 \u5206\u949F";
@@ -2526,6 +2530,55 @@ async function agentTurn(deps, agent, prompt, label, idleWaitMs = IDLE_WAIT_TIME
   if (turnError) markHomeRotateIfOverflow(turnError);
   return "";
 }
+function resolveVisionRoute(lookup, agent) {
+  try {
+    const live = agent.modelSelection?.current?.();
+    if (live?.provider && live?.model) return { provider: live.provider, model: live.model };
+  } catch {
+  }
+  if (agent.options?.provider && agent.options?.model) {
+    return { provider: agent.options.provider, model: agent.options.model };
+  }
+  try {
+    const svc = lookup("agentDefaultModel");
+    const def = svc?.currentSelection?.();
+    if (def?.provider && def?.model) return { provider: def.provider, model: def.model };
+  } catch {
+  }
+  return { provider: agent.options?.provider, model: agent.options?.model };
+}
+async function statelessVisionStream(llm, provider, model, content, timeoutMs, signal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  try {
+    let deltaText = "";
+    const blockTexts = [];
+    for await (const chunk of llm({
+      provider,
+      model,
+      messages: [{ role: "user", content }],
+      signal: combinedSignal
+    })) {
+      if (chunk.type === "text-delta" && typeof chunk.text === "string") {
+        deltaText += chunk.text;
+      } else if (chunk.type === "block-end" && chunk.block?.type === "text" && typeof chunk.block.text === "string") {
+        blockTexts.push(chunk.block.text);
+      } else if (chunk.type === "finish" && (chunk.reason?.kind === "error" || chunk.reason?.kind === "aborted")) {
+        if (signal?.aborted) throwIfAborted(signal, "vision");
+        if (timeoutSignal.aborted) throw new Error(`vision: stream timeout (${timeoutMs}ms)`);
+        const msg = chunk.reason.failure?.message || chunk.reason.failure?.code || chunk.reason.kind;
+        throw new Error(`vision stream ${chunk.reason.kind}: ${msg}`);
+      }
+    }
+    if (signal?.aborted) throwIfAborted(signal, "vision");
+    if (timeoutSignal.aborted) throw new Error(`vision: stream timeout (${timeoutMs}ms)`);
+    return deltaText.trim() ? deltaText : blockTexts.join("");
+  } catch (e) {
+    if (signal?.aborted) throwIfAborted(signal, "vision");
+    if (timeoutSignal.aborted) throw new Error(`vision: stream timeout (${timeoutMs}ms)`);
+    throw e;
+  }
+}
 async function nativeVisionTurn(deps, agent, shotPath, prompt, opts) {
   const label = opts.label ?? "vision";
   throwIfAborted(opts.signal, label);
@@ -2540,10 +2593,12 @@ async function nativeVisionTurn(deps, agent, shotPath, prompt, opts) {
   if (!attachments || typeof attachments.saveImage !== "function") {
     throw new Error("attachments service unavailable");
   }
-  const provider = agent.options?.provider;
-  const model = agent.options?.model;
+  const { provider, model } = resolveVisionRoute(lookup, agent);
   const llm = lookup("llm");
-  if (provider && model && typeof llm?.resolveModelInfo === "function") {
+  if (typeof llm?.resolveModelInfo === "function") {
+    if (!provider || !model) {
+      throw new Error("native vision route unavailable (missing provider or model)");
+    }
     let info;
     try {
       info = await llm.resolveModelInfo(provider, model, opts.signal);
@@ -2557,7 +2612,7 @@ async function nativeVisionTurn(deps, agent, shotPath, prompt, opts) {
       });
       throw new Error(`model ${model}: modality probe failed (${String(e).slice(0, 120)})`);
     }
-    if (info?.inputModalities !== void 0 && !info.inputModalities.includes("image")) {
+    if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes("image")) {
       throw new Error(`model ${model} does not accept image input`);
     }
   }
@@ -2568,11 +2623,14 @@ async function nativeVisionTurn(deps, agent, shotPath, prompt, opts) {
     name: "heartbeat-screen.jpg"
   });
   throwIfAborted(opts.signal, label);
-  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
   const content = [
     { type: "text", text: prompt },
     { type: "image", attachment: image }
   ];
+  if (provider && model && typeof llm?.stream === "function") {
+    return statelessVisionStream(llm.stream.bind(llm), provider, model, content, opts.timeoutMs, opts.signal);
+  }
+  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
   const message = createUserMessage({
     content,
     source: { kind: "heartbeat", plugin: "heartbeat", form: "snapshot", sections: [{ name: "heartbeat", text: label }] }
@@ -3128,12 +3186,21 @@ function readScreenStamp(paths) {
     return "";
   }
 }
-function shotIsCurrent(guard, paths) {
+var SHOT_MAX_AGE_MS = 30 * 6e4;
+var SHOT_FUTURE_SKEW_MS = 6e4;
+function shotIsCurrent(guard, paths, now, maxAgeMs = SHOT_MAX_AGE_MS) {
   const f = screenJpgPath(paths);
   if (!fs8.existsSync(guard.assert(f))) return false;
   const stamp = readScreenStamp(paths);
   const capturedAt = readScreenJson(guard, paths)?.captured_at ?? "";
-  return Boolean(stamp) && stamp === capturedAt;
+  if (!stamp || stamp !== capturedAt) return false;
+  if (now !== void 0) {
+    const at = Date.parse(capturedAt);
+    if (!Number.isFinite(at) || !Number.isFinite(now)) return false;
+    const ageMs = now - at;
+    if (ageMs > maxAgeMs || ageMs < -SHOT_FUTURE_SKEW_MS) return false;
+  }
+  return true;
 }
 function dropStaleShot(guard, paths) {
   burnFileSync(guard.assert(screenJpgPath(paths)));
@@ -3207,9 +3274,9 @@ function readScreenJson(guard, paths) {
     burnFileSync(tmp);
   }
 }
-function unlockShot(guard, paths) {
+function unlockShot(guard, paths, now) {
   const f = screenJpgPath(paths);
-  if (!shotIsCurrent(guard, paths)) return null;
+  if (!shotIsCurrent(guard, paths, now)) return null;
   const tmp = path9.join(paths.tmpDir, `screen.view.${Date.now()}.jpg`);
   try {
     decryptFile(guard, f, guard.assert(tmp));
@@ -4080,10 +4147,11 @@ async function expressionPhases(bc) {
   const digest = buildDigest(guard, paths, policy, { windowClass: decision.window.cls });
   const visionAgent = bc.agent;
   const runScreenVision = async () => {
-    const { describeScreenVision } = await import("./vision-TOTNTCHB.js");
+    const { describeScreenVision } = await import("./vision-NCD527SW.js");
     const screenVision = await describeScreenVision(guard, paths, {
       moduleUrl: import.meta.url,
       signal: bc.signal,
+      now: Date.now(),
       // Settings-page / composition `visionEngine` (v2.2.1-native.1): '' follows
       // data/settings/vision.json, then the built-in default (auto).
       configuredEngine: getRuntime().flags.visionEngine(),
@@ -4289,7 +4357,12 @@ async function expressionPhases(bc) {
   const materials = [];
   for (const s of kept) {
     if (seedIds.includes(s.id)) {
-      materials.push({ id: s.id, text: s.text + freshnessNote(s.observedAt, now), used: s.used });
+      materials.push({
+        id: s.id,
+        text: s.text + freshnessNote(s.observedAt, now),
+        used: s.used,
+        ...s.bvid ? { bvid: s.bvid } : {}
+      });
       if (materials.length >= 3) break;
     }
   }
@@ -5183,4 +5256,4 @@ export {
   runIntervalTick,
   startOrchestrator
 };
-//# sourceMappingURL=chunk-GEFN2XWU.js.map
+//# sourceMappingURL=chunk-5YR2JY24.js.map

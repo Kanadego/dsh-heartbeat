@@ -61,7 +61,7 @@
 
 ## 2. 固定契约速查
 
-- 当前包版本：`2.5.0`；Node：`>=22.19.0`；DSH peer：`^0.2.2-rc.1 || ^0.2.3-0`。
+- 当前包版本：`2.5.3`；Node：`>=22.19.0`；DSH peer：`^0.2.2-rc.1 || ^0.2.3-0 || ^0.3.0-rc.1 || ^0.4.0-0`。
 - Cordis 入口：`name="heartbeat"`，模块级 `inject=["agents"]`；`settings`、`tools`、`connection`、`agentPresets` 延迟挂载。
 - 数据目录优先级：`HEARTBEAT_DATA_DIR` > `config.dataDir` > `$DSH_HOME/heartbeat-data`；`DSH_HOME` 未设置时回退 `~/.dsh`；显式目录不自动搬迁；旧包内数据搬迁失败时会暂时继续使用原目录。
 - 插件声明 7 个模型工具：日常会话 5 个（`ledger`、`corrections`、`seed_report`、`notepad`、`excerpt`），引擎室 2 个（`person_write`、`person_read`）；实际注册受开关、宿主能力和会话作用域影响。

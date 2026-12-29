@@ -69,17 +69,38 @@ export function readScreenStamp(paths: WorkspacePaths): string {
 }
 
 /**
- * HB-15: is the picture on disk this beat's own? True only when the file is
- * there, the stamp is there, and both name the same captured_at as the
- * screen.json snapshot. Existence is not ownership - a leftover from an earlier
- * beat fails this test and must not be described as "now".
+ * Issue #18: maximum age of a screenshot before it is considered stale and
+ * refused by vision (30 min covers a long wander/refill phase while blocking
+ * overnight or post-sleep leftovers). Clock skew tolerance allows up to 60s
+ * of future drift without false rejections.
  */
-export function shotIsCurrent(guard: PathGuard, paths: WorkspacePaths): boolean {
+export const SHOT_MAX_AGE_MS = 30 * 60_000;
+export const SHOT_FUTURE_SKEW_MS = 60_000;
+
+/**
+ * HB-15 + Issue #18: is the picture on disk this beat's own? True only when the
+ * file is there, the stamp is there, and both name the same captured_at as the
+ * screen.json snapshot. When `now` is supplied (production vision path), the
+ * capture must also be fresh within `maxAgeMs`.
+ */
+export function shotIsCurrent(
+  guard: PathGuard,
+  paths: WorkspacePaths,
+  now?: number,
+  maxAgeMs: number = SHOT_MAX_AGE_MS,
+): boolean {
   const f = screenJpgPath(paths);
   if (!fs.existsSync(guard.assert(f))) return false;
   const stamp = readScreenStamp(paths);
   const capturedAt = readScreenJson(guard, paths)?.captured_at ?? '';
-  return Boolean(stamp) && stamp === capturedAt;
+  if (!stamp || stamp !== capturedAt) return false;
+  if (now !== undefined) {
+    const at = Date.parse(capturedAt);
+    if (!Number.isFinite(at) || !Number.isFinite(now)) return false;
+    const ageMs = now - at;
+    if (ageMs > maxAgeMs || ageMs < -SHOT_FUTURE_SKEW_MS) return false;
+  }
+  return true;
 }
 
 /**
@@ -195,11 +216,11 @@ export function readScreenJson(guard: PathGuard, paths: WorkspacePaths): ScreenJ
  * "Use then burn": decrypt the screenshot into data/tmp for on-demand
  * analysis. Caller MUST delete the returned path right after use.
  */
-export function unlockShot(guard: PathGuard, paths: WorkspacePaths): string | null {
+export function unlockShot(guard: PathGuard, paths: WorkspacePaths, now?: number): string | null {
   const f = screenJpgPath(paths);
-  // HB-15: refuse anything that is not this beat's shot; returning null keeps
-  // vision off rather than describing an old screen as now.
-  if (!shotIsCurrent(guard, paths)) return null;
+  // HB-15 + Issue #18: refuse anything that is not this beat's fresh shot;
+  // returning null keeps vision off rather than describing an old screen as now.
+  if (!shotIsCurrent(guard, paths, now)) return null;
   const tmp = path.join(paths.tmpDir, `screen.view.${Date.now()}.jpg`);
   try {
     decryptFile(guard, f, guard.assert(tmp));

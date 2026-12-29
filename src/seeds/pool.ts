@@ -79,6 +79,9 @@ export interface AddSeedInput {
    *  set it (bilibili uses view_at); the seed text stays time-neutral and the
    *  「约 N 小时前」 note is composed at package time. */
   observedAt?: string;
+  /** Optional Bilibili BV id (issue #17), carried as metadata so caption
+   *  truncation never cuts it off. */
+  bvid?: string;
 }
 
 export type DuplicateReason = 'exact' | 'normalized' | 'similar';
@@ -373,6 +376,8 @@ function addSeedLocked(
     if (input.observedAt && (!kept.observedAt || parseIso(input.observedAt) > parseIso(kept.observedAt))) {
       kept.observedAt = input.observedAt;
     }
+    const mergeBvid = input.bvid?.trim();
+    if (mergeBvid && !kept.bvid) kept.bvid = mergeBvid;
     kept.protected = kept.protected || source === 'hand' || (source === 'profile' && confidence >= 0.7);
     // remove the other same-topic actives (merged into kept)
     for (const extra of sameTopic.slice(1)) {
@@ -452,6 +457,7 @@ function addSeedLocked(
     expiresAt: new Date(now + ttlMs).toISOString(),
     ...(input.ttlDaysOverride !== undefined ? { ttlDaysOverride: input.ttlDaysOverride } : {}),
     ...(input.observedAt ? { observedAt: input.observedAt } : {}),
+    ...(input.bvid?.trim() ? { bvid: input.bvid.trim() } : {}),
     lastUsedAt: null,
     lastEvidenceAt: nowIso,
     status: 'active',

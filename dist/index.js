@@ -53,7 +53,7 @@ import {
   sessionEvents,
   startOrchestrator,
   writeNote
-} from "./chunk-GEFN2XWU.js";
+} from "./chunk-5YR2JY24.js";
 import {
   clearFocusState,
   readFocusState,
@@ -85,7 +85,7 @@ import {
   scanPending,
   seedBookFile,
   seedsFilePath
-} from "./chunk-LIBHNGLT.js";
+} from "./chunk-VVYJLLRJ.js";
 import {
   getCurrentDeliveryId,
   getRuntime,
@@ -2013,6 +2013,7 @@ async function runBilibiliSource(deps) {
     }
     try {
       const observedAt = observedAtFor(r);
+      const cleanBvid = bvid.trim();
       const added = addSeed(guard, poolFile, policy, {
         text,
         tag: "scene",
@@ -2020,7 +2021,8 @@ async function runBilibiliSource(deps) {
         category: "topic",
         noMerge: true,
         ttlDaysOverride: BILI_SEED_TTL_DAYS,
-        ...observedAt ? { observedAt } : {}
+        ...observedAt ? { observedAt } : {},
+        ...cleanBvid ? { bvid: cleanBvid } : {}
       }, now, audit2);
       fresh.push({ bvid, at: now });
       if (added.kind === "added") result.added = (result.added ?? 0) + 1;

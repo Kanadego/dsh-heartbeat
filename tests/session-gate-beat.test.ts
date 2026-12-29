@@ -635,7 +635,7 @@ function countingVisionAgent(): { agent: Record<string, unknown>; followups: () 
   const agent = {
     id: 'hb-home',
     session: { id: 'session-home', events, snapshotEvents: () => events },
-    options: { model: 'test-model' },
+    options: { provider: 'test-provider', model: 'test-model' },
     followup: (message: unknown) => {
       count += 1;
       const content = (message as { content?: { type?: string }[] }).content ?? [];
@@ -1136,7 +1136,7 @@ test('beat: an abort landing in the spoken (expression) turn unwinds as beat_abo
   const agent = {
     id: 'hb-home',
     session: { id: 'session-home', events, snapshotEvents: () => events },
-    options: { model: 'test-model' },
+    options: { provider: 'test-provider', model: 'test-model' },
     followup: (message: unknown) => {
       const content = (message as { content?: { type?: string }[] }).content ?? [];
       if (content.some((p) => p.type === 'image')) {

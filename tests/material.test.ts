@@ -17,6 +17,7 @@ import {
   reconcileDelivery,
   wantHonestOption,
   materialLines,
+  seedCandidateLine,
   type DeliveryReportInput,
   type MaterialInput,
 } from '../src/core/material.js';
@@ -246,6 +247,22 @@ test('reconcileDelivery: reported silence without speech is legitimate and keeps
   assert.equal(a.spoken, 'silent');
   assert.equal(a.source, 'report');
   assert.equal(a.reason, '素材不搭');
+});
+
+test('issue #17: bvid is rendered in candidate lines and delivery packages even when title exceeds 50 chars', () => {
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const longTitle = '他看完了《' + '很长的视频标题'.repeat(12) + '》';
+  const cand = seedCandidateLine({
+    id: 's7',
+    text: longTitle,
+    bvid: 'BV1xx411c7mD',
+    observedAt: '2026-12-20T10:00:00Z',
+  }, now);
+  assert.ok(cand.includes('（BV1xx411c7mD）'), 'candidate line keeps bvid outside the 50-char slice');
+  assert.ok(cand.includes('（约 2 小时前）'), 'freshness note stays intact');
+
+  const pkg = buildMaterialPrompt([{ id: 's7', text: longTitle, used: 0, bvid: 'BV1xx411c7mD' }]);
+  assert.ok(pkg.includes('- [s7] ') && pkg.includes('（BV1xx411c7mD）'), 'delivery package carries bvid');
 });
 
 test('reconcileDelivery: reported silence but she actually spoke → heartfelt', () => {

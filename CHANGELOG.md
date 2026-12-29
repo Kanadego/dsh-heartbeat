@@ -2,7 +2,7 @@
 
 dsh-heartbeat 的完整版本历史，最新的在最上面。
 
-> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.5.x，并展开最新小版本 v2.5.2；更早的记录都收在这里。
+> [README](README.md) 的「版本更新」章节只保留当前大版本 v2.5.x，并展开最新小版本 v2.5.3；更早的记录都收在这里。
 
 - 逐版独立的 release notes（v1.6.2 起）：[docs/releases/](docs/releases/README.md)
 - v1.4.x 及更早：见 [docs/releases/legacy-changelog.md](docs/releases/legacy-changelog.md)
@@ -18,14 +18,30 @@ dsh-heartbeat 的完整版本历史，最新的在最上面。
 | 想调整快照保留天数 | 在用户策略文件 `settings/policy.json` 设置 `profile.retentionDays`；默认 30 天，面板暂无入口 |
 | 使用旧 DSH 宿主 | 画像工具会回退到全局注册并加正身会话校验；功能不缺失，但工具隔离粒度依赖宿主能力 |
 
-**当前兼容范围**：插件 v2.5.2，Node >=22.19.0，DSH peer ^0.2.2-rc.1 || ^0.2.3-0 || ^0.3.0-rc.1。
+**当前兼容范围**：插件 v2.5.3，Node >=22.19.0，DSH peer `^0.2.2-rc.1 || ^0.2.3-0 || ^0.3.0-rc.1 || ^0.4.0-0`。
 
-**日期与证据**：v2.5.1 文档更新于 2026-12-13；release commit 与 tag 待发版。
+**日期与证据**：v2.5.3 文档更新于 2026-12-29。
 
 ---
 
 <details open>
 <summary><b>v2.5.x</b></summary>
+
+### v2.5.3 · 2026-12-29（无状态原生看图 · B 站素材附带 BV 号 · 兼容 DSH 0.4.x）
+
+#### 用户可感知的变化
+
+- 修复原生看图把前一天或更早的画面当成「此刻在做」并反复复读的问题（issue #18）：看图改为无状态单次调用，不再携带引擎室历史上下文，也不再把看图消息写入引擎室会话；同时收紧多模态模型校验并拒绝过时残留截图。
+- B 站视频素材附带 BV 号（issue #17）：候选与投递包会在素材后标出 `（BV...）`，方便直接检索和展开聊，长标题截断也不会切掉 BV 号。
+- 宿主兼容范围扩展至 DSH `0.4.x` 系列（`^0.4.0-0`）。
+
+#### 行为变化
+
+- `nativeVisionTurn` 优先走宿主 `ctx.llm.stream` 无状态单次调用，仅在老宿主未暴露 `llm.stream` 时回退 `agent.followup`。
+- 视觉路由解析优先读取 `agent.modelSelection.current()`，且要求 `llm.resolveModelInfo` 明确返回含 `'image'` 的 `inputModalities`（缺失或未声明均 fail-closed）。
+- `shotIsCurrent` / `unlockShot` 在生产路径传入当前时间并施加 30 分钟新鲜度上限（`SHOT_MAX_AGE_MS`）与 60 秒时钟超前容忍。
+- `Seed` 新增可选 `bvid` 字段，B 站入池时原样落盘并在 `seedCandidateLine` / `materialLines` 尾部渲染。
+- `peerDependencies["@deepseek-ai/dsh-llm"]` 扩展为 `^0.2.2-rc.1 || ^0.2.3-0 || ^0.3.0-rc.1 || ^0.4.0-0`。
 
 ### v2.5.2 · 2026-12-14（宿主兼容范围扩展至 DSH 0.3.0 预发布系列）
 

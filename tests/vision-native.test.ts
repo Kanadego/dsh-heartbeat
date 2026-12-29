@@ -1689,3 +1689,116 @@ test('engine: configuredEngine=modlens takes effect without editing vision.json'
   assert.equal(vision.engine, 'modlens');
   assert.equal(native.calls.length, 0, 'the setting can keep the old ModLens behaviour');
 });
+
+// ── issue #18: stateless ctx.llm.stream + strict modality gating ─────────
+
+test('issue #18: nativeVisionTurn prefers stateless ctx.llm.stream and never touches home session history', async () => {
+  const host = fakeHost('不应被调用的旧会话回复');
+  const shot = path.join(workspace().tmpDir, 'shot-stateless.jpg');
+  fs.writeFileSync(shot, 'JPEG');
+  const streamCalls: unknown[] = [];
+  const llm = {
+    resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+    stream: async function* (options: unknown) {
+      streamCalls.push(options);
+      yield { type: 'text-delta', text: '他正在看' };
+      yield { type: 'text-delta', text: '代码编辑器' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const turn = await nativeVisionTurn(
+    hostDeps({ attachments: { saveImage: async () => imageRef }, llm }),
+    host.agent as never,
+    shot,
+    '只看这一张图',
+    { timeoutMs: 5_000 },
+  );
+  assert.equal(turn, '他正在看代码编辑器');
+  assert.equal(streamCalls.length, 1, 'stateless llm.stream was invoked once');
+  assert.equal(host.messages.length, 0, 'home session agent.followup was never touched');
+  const req = streamCalls[0] as { provider: string; model: string; messages: { role: string; content: unknown[] }[] };
+  assert.equal(req.provider, 'deepseek');
+  assert.equal(req.model, 'deepseek-flash');
+  assert.equal(req.messages.length, 1, 'stateless request carries only the single user message');
+  assert.equal(req.messages[0]!.role, 'user');
+  assert.equal(req.messages[0]!.content.length, 2);
+});
+
+test('issue #18: nativeVisionTurn reads live modelSelection.current() and rejects text-only switched models', async () => {
+  const host = fakeHost('编出来的画面');
+  const agentWithSwitch = {
+    ...host.agent,
+    // options still say an image-capable model, but the user switched the session to a text-only model
+    options: { provider: 'deepseek', model: 'deepseek-flash' },
+    modelSelection: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+  };
+  const shot = path.join(workspace().tmpDir, 'shot-switched.jpg');
+  fs.writeFileSync(shot, 'JPEG');
+  let probedModel = '';
+  const llm = {
+    resolveModelInfo: async (_p: string, m: string) => {
+      probedModel = m;
+      return { inputModalities: m === 'deepseek-chat' ? ['text'] : ['text', 'image'] };
+    },
+    stream: async function* () {
+      yield { type: 'text-delta', text: '不该执行' };
+    },
+  };
+  await assert.rejects(
+    nativeVisionTurn(
+      hostDeps({ attachments: { saveImage: async () => imageRef }, llm }),
+      agentWithSwitch as never,
+      shot,
+      '看这张图',
+      { timeoutMs: 5_000 },
+    ),
+    /does not accept image input/,
+  );
+  assert.equal(probedModel, 'deepseek-chat', 'probed the live switched model, not stale options');
+  assert.equal(host.messages.length, 0);
+});
+
+test('issue #18: nativeVisionTurn fails closed when inputModalities is undefined (uncatalogued/text route)', async () => {
+  const host = fakeHost('编出来的画面');
+  const shot = path.join(workspace().tmpDir, 'shot-undef-mod.jpg');
+  fs.writeFileSync(shot, 'JPEG');
+  const llm = {
+    resolveModelInfo: async () => ({}),
+    stream: async function* () {
+      yield { type: 'text-delta', text: '不该执行' };
+    },
+  };
+  await assert.rejects(
+    nativeVisionTurn(
+      hostDeps({ attachments: { saveImage: async () => imageRef }, llm }),
+      host.agent as never,
+      shot,
+      '看这张图',
+      { timeoutMs: 5_000 },
+    ),
+    /does not accept image input/,
+  );
+  assert.equal(host.messages.length, 0);
+});
+
+test('issue #18: stateless stream error finish rejects cleanly', async () => {
+  const host = fakeHost('unused');
+  const shot = path.join(workspace().tmpDir, 'shot-stream-err.jpg');
+  fs.writeFileSync(shot, 'JPEG');
+  const llm = {
+    resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+    stream: async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'upstream 502', code: 'UPSTREAM' } } };
+    },
+  };
+  await assert.rejects(
+    nativeVisionTurn(
+      hostDeps({ attachments: { saveImage: async () => imageRef }, llm }),
+      host.agent as never,
+      shot,
+      '看这张图',
+      { timeoutMs: 5_000 },
+    ),
+    /upstream 502/,
+  );
+});

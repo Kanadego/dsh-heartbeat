@@ -2,9 +2,9 @@ import {
   BeatAbortedError,
   burnUnlocked,
   unlockShot
-} from "./chunk-GEFN2XWU.js";
+} from "./chunk-5YR2JY24.js";
 import "./chunk-4OQXAHU5.js";
-import "./chunk-LIBHNGLT.js";
+import "./chunk-VVYJLLRJ.js";
 import "./chunk-5CVAW5AS.js";
 import "./chunk-YD2K4HNT.js";
 import "./chunk-2PAD7BXK.js";
@@ -220,7 +220,7 @@ async function describeScreenShot(guard, paths, opts) {
   const settings = opts.settings ?? readVisionSettings(guard, paths);
   const provider = opts.provider ?? settings.provider ?? DEFAULT_VISION_PROVIDER;
   try {
-    shot = unlockShot(guard, paths);
+    shot = unlockShot(guard, paths, opts.now);
     if (!shot) return modlensFailure("no screenshot this beat");
     const args = [
       mainJs,
@@ -326,7 +326,7 @@ async function describeScreenShotNative(guard, paths, opts) {
   const timeoutMs = opts.timeoutMs ?? VISION_TIMEOUT_MS;
   let shot = null;
   try {
-    shot = unlockShot(guard, paths);
+    shot = unlockShot(guard, paths, opts.now);
     if (!shot) return { ok: false, summary: null, error: "no screenshot this beat", engine: "native" };
     const raw = await opts.turn(shot, prompt, {
       timeoutMs,
@@ -376,7 +376,8 @@ async function describeScreenVision(guard, paths, opts) {
       provider: opts.provider,
       settings,
       signal: opts.signal,
-      projectContext: projectContext()
+      projectContext: projectContext(),
+      ...opts.now === void 0 ? {} : { now: opts.now }
     });
     if (opts.signal?.aborted) {
       throwVisionAborted(result.ok ? "beat cancelled mid-read" : result.error ?? "modlens failed");
@@ -391,7 +392,8 @@ async function describeScreenVision(guard, paths, opts) {
     prompt: opts.prompt,
     settings,
     signal: opts.signal,
-    projectContext: projectContext()
+    projectContext: projectContext(),
+    ...opts.now === void 0 ? {} : { now: opts.now }
   }) : { ok: false, summary: null, error: "native vision unavailable", engine: "native" };
   if (opts.signal?.aborted) {
     throw new Error(
@@ -422,4 +424,4 @@ export {
   resolveVisionEnginePrecedence,
   scrubShotPath
 };
-//# sourceMappingURL=vision-TOTNTCHB.js.map
+//# sourceMappingURL=vision-NCD527SW.js.map

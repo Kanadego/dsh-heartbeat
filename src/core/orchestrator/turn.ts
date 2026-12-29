@@ -123,17 +123,87 @@ export async function agentTurn(
   return '';
 }
 
+/** Resolve the effective provider/model route for native vision (issue #18):
+ *  prefer the session's live `modelSelection.current()` (reflects manual model
+ *  switches), then `agent.options`, then `agentDefaultModel`. */
+function resolveVisionRoute(
+  lookup: (name: string) => unknown,
+  agent: HostAgent,
+): { provider?: string; model?: string } {
+  try {
+    const live = agent.modelSelection?.current?.();
+    if (live?.provider && live?.model) return { provider: live.provider, model: live.model };
+  } catch { /* fall through to options */ }
+  if (agent.options?.provider && agent.options?.model) {
+    return { provider: agent.options.provider, model: agent.options.model };
+  }
+  try {
+    const svc = lookup('agentDefaultModel') as
+      | { currentSelection?(): { provider?: string; model?: string } }
+      | undefined;
+    const def = svc?.currentSelection?.();
+    if (def?.provider && def?.model) return { provider: def.provider, model: def.model };
+  } catch { /* fall through */ }
+  return { provider: agent.options?.provider, model: agent.options?.model };
+}
+
+/** One stateless vision call via `ctx.llm.stream` (issue #18): carries ONLY the
+ *  prompt and the fresh screenshot — zero home-session history, so the model
+ *  cannot repeat yesterday's screen description from prior turns. Uses
+ *  AbortSignal.timeout + AbortSignal.any so no raw timers live outside
+ *  scheduler.ts. */
+async function statelessVisionStream(
+  llm: NonNullable<HostModelInfoSource['stream']>,
+  provider: string,
+  model: string,
+  content: readonly unknown[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  try {
+    let deltaText = '';
+    const blockTexts: string[] = [];
+    for await (const chunk of llm({
+      provider,
+      model,
+      messages: [{ role: 'user', content }],
+      signal: combinedSignal,
+    })) {
+      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+        deltaText += chunk.text;
+      } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
+        blockTexts.push(chunk.block.text);
+      } else if (chunk.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
+        if (signal?.aborted) throwIfAborted(signal, 'vision');
+        if (timeoutSignal.aborted) throw new Error(`vision: stream timeout (${timeoutMs}ms)`);
+        const msg = chunk.reason.failure?.message || chunk.reason.failure?.code || chunk.reason.kind;
+        throw new Error(`vision stream ${chunk.reason.kind}: ${msg}`);
+      }
+    }
+    if (signal?.aborted) throwIfAborted(signal, 'vision');
+    if (timeoutSignal.aborted) throw new Error(`vision: stream timeout (${timeoutMs}ms)`);
+    return deltaText.trim() ? deltaText : blockTexts.join('');
+  } catch (e) {
+    if (signal?.aborted) throwIfAborted(signal, 'vision');
+    if (timeoutSignal.aborted) throw new Error(`vision: stream timeout (${timeoutMs}ms)`);
+    throw e;
+  }
+}
+
 /**
- * 原生看图（v2.2.1-native.1，engine=native/auto）：让本机心跳 agent 自己看这一跳的截图。
- * 图片走宿主自己的通道——`attachments.saveImage` 换成持久图片引用，再
- * `createUserMessage` 带 image 内容块、`agent.followup` 投给这个 agent——和用户
- * 在会话里贴一张图完全同一条路，消息不手搓、会话记录不破坏。
+ * 原生看图（v2.2.1-native.1，issue #18 升级为无状态优先）：
+ * 图片走宿主自己的通道——`attachments.saveImage` 换成持久图片引用；
+ * 优先走 `ctx.llm.stream` 无状态单次调用（不携带引擎室历史上下文、不污染 home 会话，
+ * 避免模型从旧对话复读昨天的画面）；仅当宿主不暴露 `llm.stream` 时回退到
+ * `createUserMessage` + `agent.followup`。
  *
  * 失败就抛（调用方据此回退 ModLens），包括：
- *   - 没有 attachments 服务 / 模型路由不吃图片输入（`inputModalities` 缺 image）——
- *     后者必须提前拦：宿主会把图片换成一段"图片已省略"的占位文本，模型照样回话，
- *     结果是一条"看起来成功"的编造画面；
- *   - 这一轮报错 / 超时（超时与取消沿用 agentTurn 的 withTimeout + onAbort 契约）；
+ *   - 没有 attachments 服务 / 模型路由未明确声明支持图片输入（`inputModalities`
+ *     缺失或不含 `image`）——必须提前 fail-closed，防止宿主静默替换成"图片已省略"
+ *     占位文本后模型盲猜；
+ *   - 这一轮报错 / 超时；
  *   - 这一轮没有任何 assistant 文本。
  */
 export async function nativeVisionTurn(
@@ -158,12 +228,15 @@ export async function nativeVisionTurn(
   if (!attachments || typeof attachments.saveImage !== 'function') {
     throw new Error('attachments service unavailable');
   }
-  // 能力闸门：宿主自己也这么查（session prompt 端点），否则 image 会被投影成
-  // "[image omitted because this model accepts text only ...]" 的占位文本。
-  const provider = agent.options?.provider;
-  const model = agent.options?.model;
+  // 能力闸门（issue #18 收紧）：优先读真实生效的会话模型选择，并要求
+  // inputModalities 明确包含 'image'；缺失或未声明均 fail-closed，防止纯文本
+  // 或未登记路由把图片静默替换成占位文本后编造画面。
+  const { provider, model } = resolveVisionRoute(lookup, agent);
   const llm = lookup('llm') as HostModelInfoSource | undefined;
-  if (provider && model && typeof llm?.resolveModelInfo === 'function') {
+  if (typeof llm?.resolveModelInfo === 'function') {
+    if (!provider || !model) {
+      throw new Error('native vision route unavailable (missing provider or model)');
+    }
     // N6: the registry is a host service and CAN throw (model list still
     // loading, registry jitter). The old code let that escape untyped and
     // unaudited, so every hop fell back to ModLens silently. Probe failures
@@ -182,7 +255,7 @@ export async function nativeVisionTurn(
       });
       throw new Error(`model ${model}: modality probe failed (${String(e).slice(0, 120)})`);
     }
-    if (info?.inputModalities !== undefined && !info.inputModalities.includes('image')) {
+    if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
       throw new Error(`model ${model} does not accept image input`);
     }
   }
@@ -200,15 +273,20 @@ export async function nativeVisionTurn(
   // referencing the fresh attachment. (The durable host copy already exists and
   // has no delete API; this guard keeps it out of the session.)
   throwIfAborted(opts.signal, label);
-  const { createUserMessage } = await import('@deepseek-ai/dsh-llm');
-  // dsh-attachment 不是本插件的依赖：图片引用在这里只是"宿主给的对象，原样交还"，
-  // 所以只在建消息这一处透传（类型由宿主包拥有，形状见 ImageBlock.attachment）。
   const content = [
     { type: 'text', text: prompt },
     { type: 'image', attachment: image },
-  ] as unknown as Parameters<typeof createUserMessage>[0]['content'];
+  ];
+  // Issue #18: prefer stateless one-shot `ctx.llm.stream` so vision never reads
+  // or pollutes the long-lived engine-room home session.
+  if (provider && model && typeof llm?.stream === 'function') {
+    return statelessVisionStream(llm.stream.bind(llm), provider, model, content, opts.timeoutMs, opts.signal);
+  }
+  const { createUserMessage } = await import('@deepseek-ai/dsh-llm');
+  // dsh-attachment 不是本插件的依赖：图片引用在这里只是"宿主给的对象，原样交还"，
+  // 所以只在建消息这一处透传（类型由宿主包拥有，形状见 ImageBlock.attachment）。
   const message = createUserMessage({
-    content,
+    content: content as unknown as Parameters<typeof createUserMessage>[0]['content'],
     source: { kind: 'heartbeat', plugin: 'heartbeat', form: 'snapshot', sections: [{ name: 'heartbeat', text: label }] },
   });
   const before = sessionEventCount(agent.session);

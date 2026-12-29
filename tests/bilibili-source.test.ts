@@ -364,3 +364,27 @@ test('fetchBiliHistory sends the cursor URL, cookie and a desktop UA', async () 
   assert.ok(req.url.includes('ps=8'));
   assert.equal(req.cookie, 'SESSDATA=sessval');
 });
+
+test('issue #17: runBilibiliSource stores bvid on the seed without polluting caption text', async () => {
+  const paths = workspace();
+  saveJson(guard, path.join(paths.dataDir, BILI_SESSION_FILE), { sessdata: 'sessval', savedAt: Date.now() });
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const res = await runBilibiliSource({
+    guard,
+    paths,
+    policy,
+    now,
+    fetchImpl: fakeFetch(0, [{
+      title: '深入理解 TypeScript 类型系统',
+      duration: 600,
+      progress: 580,
+      view_at: Math.floor((now - 3600_000) / 1000),
+      history: { bvid: 'BV1xx411c7mD', business: 'archive' },
+    }]),
+  });
+  assert.equal(res.added, 1);
+  const seeds = loadPool(guard, seedsFilePath(paths.dataDir)).seeds;
+  assert.equal(seeds.length, 1);
+  assert.equal(seeds[0]!.bvid, 'BV1xx411c7mD');
+  assert.equal(seeds[0]!.text, '他看完了《深入理解 TypeScript 类型系统》');
+});

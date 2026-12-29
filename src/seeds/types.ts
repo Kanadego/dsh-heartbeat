@@ -42,6 +42,10 @@ export interface Seed {
    *  The caption itself never carries a time word; the live note is composed
    *  at package time from this field (material.ts freshnessNote). */
   observedAt?: string;
+  /** Bilibili video BV id (issue #17): kept outside `text` so long titles
+   *  cannot truncate it away, and appended when rendering candidates/packages
+   *  so the voice session can look up or discuss the exact video. */
+  bvid?: string;
   lastUsedAt: string | null;
   /** Fresh-evidence watermark: rule 1 spares seeds with evidence newer than last use. */
   lastEvidenceAt: string;

@@ -280,6 +280,8 @@ function addSeedLocked(guard, file, policy, input, now, audit) {
     if (input.observedAt && (!kept.observedAt || parseIso(input.observedAt) > parseIso(kept.observedAt))) {
       kept.observedAt = input.observedAt;
     }
+    const mergeBvid = input.bvid?.trim();
+    if (mergeBvid && !kept.bvid) kept.bvid = mergeBvid;
     kept.protected = kept.protected || source === "hand" || source === "profile" && confidence >= 0.7;
     for (const extra of sameTopic.slice(1)) {
       extra.status = "archived";
@@ -347,6 +349,7 @@ function addSeedLocked(guard, file, policy, input, now, audit) {
     expiresAt: new Date(now + ttlMs).toISOString(),
     ...input.ttlDaysOverride !== void 0 ? { ttlDaysOverride: input.ttlDaysOverride } : {},
     ...input.observedAt ? { observedAt: input.observedAt } : {},
+    ...input.bvid?.trim() ? { bvid: input.bvid.trim() } : {},
     lastUsedAt: null,
     lastEvidenceAt: nowIso,
     status: "active"
@@ -1275,4 +1278,4 @@ export {
   buildWeeklyPrompt,
   renderTemplateReport
 };
-//# sourceMappingURL=chunk-LIBHNGLT.js.map
+//# sourceMappingURL=chunk-VVYJLLRJ.js.map
