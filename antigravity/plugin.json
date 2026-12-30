@@ -1,0 +1,6 @@
+{
+  "name": "heartbeat-books",
+  "displayName": "Heartbeat Books",
+  "version": "2.5.3",
+  "description": "共享心跳插件的三本明文册子（账本 ledger、错题本 corrections、摘抄本 excerpt），与 DSH 实时共用同一数据目录。"
+}

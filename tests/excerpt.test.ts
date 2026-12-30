@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { initWorkspace, resetWorkspaceForTest, workspace } from '../src/core/paths.js';
 import { createPathGuard } from '../src/core/path-guard.js';
+import { FileLockTimeoutError } from '../src/core/file-lock.js';
 import {
   EXCERPT_HEADER,
   appendExcerpt,
@@ -168,4 +169,35 @@ test('bad input fails soft with a message, never throws', async () => {
   assert.equal((await run({ action: 'explode' })).ok, false);
   await assert.doesNotReject(() => run(null));
   await assert.doesNotReject(() => run({}));
+});
+
+test('appendExcerpt and removeExcerpt honor cross-process file locks (fail-closed + lockOpts passthrough)', () => {
+  const seeded = appendExcerpt(guard, file, '保留的一句', Date.parse('2026-12-30T16:00:00'));
+  assert.equal(fs.existsSync(`${file}.lock`), false, 'lock is released after normal append');
+  const snapshotBefore = fs.readFileSync(file, 'utf8');
+
+  fs.writeFileSync(`${file}.lock`, `${process.pid} ${new Date().toISOString()}\n`, 'utf8');
+  try {
+    const t0 = Date.now();
+    assert.throws(
+      () => appendExcerpt(guard, file, '锁住时不该写入', Date.now(), { waitMs: 40 }),
+      FileLockTimeoutError,
+    );
+    assert.ok(Date.now() - t0 < 1000, 'lockOpts.waitMs must be forwarded rather than falling back to 3000ms');
+    assert.equal(fs.readFileSync(file, 'utf8'), snapshotBefore, 'append must not touch disk when lock fails');
+
+    const t1 = Date.now();
+    assert.throws(
+      () => removeExcerpt(guard, file, seeded.id, { waitMs: 40 }),
+      FileLockTimeoutError,
+    );
+    assert.ok(Date.now() - t1 < 1000, 'lockOpts.waitMs must be forwarded on removeExcerpt');
+    assert.equal(fs.readFileSync(file, 'utf8'), snapshotBefore, 'remove must not touch disk when lock fails');
+  } finally {
+    fs.rmSync(`${file}.lock`, { force: true });
+  }
+
+  assert.ok(removeExcerpt(guard, file, seeded.id));
+  assert.equal(fs.existsSync(`${file}.lock`), false, 'lock is released after normal remove');
+  assert.equal(readExcerpts(guard, file).entries.length, 0);
 });

@@ -93,7 +93,8 @@ projects 分区仍保存项目画像条目，运行状态由 `projects-state.jso
 | `src/profile/store.ts`、`commit.ts`、`consolidate.ts`、`person-tool.ts`、`snapshot.ts`、`inbox.ts`、`digest.ts`、`types.ts`、`schema.ts`、`comm-boundary.ts` | 四分区画像、收件箱、整合、工具、快照与恢复、沟通边界派生 |
 | `src/notepad/store.ts`、`tool.ts` | 单格加密便签与工具 |
 | `src/ledger/ledger.ts`、`archive.ts`、`tool.ts` | 账本、错题本、归档与工具 |
-| `src/excerpt/excerpt.ts`、`tool.ts` | 明文摘抄本与工具 |
+| `src/excerpt/excerpt.ts`、`tool.ts` | 明文摘抄本、跨进程文件锁与工具 |
+| `src/mcp/books-server.ts`、`antigravity/` | 三本明文册子（`ledger` / `corrections` / `excerpt`）的 stdio MCP 服务与 Antigravity 原生插件壳 |
 | `src/weekly/report.ts`、`collect.ts` | 周报、锚点与保留裁剪 |
 | `src/rhythm/rhythm.ts` | 作息统计 |
 | `src/statusbar/store.ts`、`track.ts`、`time-inject.ts` | 双轨状态栏、状态卡、时间注入与子代理门控 |
@@ -278,6 +279,8 @@ projects 分区仍保存项目画像条目，运行状态由 `projects-state.jso
 账本和错题本都只保留活页，`markDone` 先把完成项追加进归档，再改写活页，因此崩溃时不会丢完成记录。归档去重覆盖同章重放、`RETRY_WINDOW_MS`（10 分钟）重试、`RETRY_WALL_GRACE_MS`（1 小时）夏令时墙钟差和 `FUTURE_GRACE_MS`（24 小时）未来日期宽限。
 
 首次运行会把旧活页中的完成行搬进归档，并在 `settings/state.json` 写入迁移标记前完成备份。已知限制是时区向东移动时，墙钟差可能让同一次完成产生两行；当前不扩大去重窗口，周报可能多计一次。
+
+三本明文册子（`ledger`、`corrections`、`excerpt`）在运行时均无内存缓存，写路径统一持 `.lock` 跨进程文件锁并经 `fsync` 原子替换落盘。仓库通过 `src/mcp/books-server.ts` 与 `antigravity/` 插件目录额外提供轻量 `stdio` MCP 入口，供 Antigravity 等外部宿主实时共用同一 `dataDir` 下的三本册子；绑定心跳节拍或单进程事务边界的 `notepad`、`seed_report` 与 `projects` 不在跨宿主 MCP 暴露范围内。
 
 #### 原生看图
 

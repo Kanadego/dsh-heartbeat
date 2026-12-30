@@ -15,7 +15,7 @@
 3. 需要发布说明与升级动作：读 [CHANGELOG.md](CHANGELOG.md)。
 4. 本文用于定位源码、工具契约与红线；路径比行号稳定。
 
-项目是 Cordis 插件，Node `>=22.19.0`，TypeScript + tsup，产物为 `dist/index.js` 与 `dist/cli/index.js`。浏览器端入口是仓库根目录 `client.js`。
+项目是 Cordis 插件，Node `>=22.19.0`，TypeScript + tsup，产物为 `dist/index.js`、`dist/cli/index.js` 与 `dist/mcp/books-server.js`（供 Antigravity 等外部 MCP 宿主通过 `antigravity/` 薄壳共享三本明文册子）。浏览器端入口是仓库根目录 `client.js`。
 
 ---
 
@@ -178,7 +178,11 @@ tool.ts[DE5S]: F:注册账本与错题本模型工具 | R:code:src/ledger/ledger
 tool.ts[DE5S]: F:注册单格心事匣工具 | R:code:src/notepad/store.ts,code:src/index.ts,code:src/core/session-gate.ts | A:buildNotepadTool | S:只在投递会话可见；同文本保留年龄；写新盖旧
 
 ===/<repository>/src/excerpt/===
+excerpt.ts[DD5S]: F:管理明文摘抄本持久化与跨进程锁 | R:code:src/excerpt/tool.ts,code:src/core/file-lock.ts,code:src/vault/vault.ts | A:appendExcerpt,removeExcerpt,readExcerpts,recentExcerpts | S:写路径持 .lock 跨进程锁且失败关闭；手写无法识别行原样保留
 tool.ts[DE3T]: F:注册明文摘抄本工具 | R:code:src/excerpt/excerpt.ts,code:src/index.ts | A:buildExcerptTool | S:单条 300 字；list 最近 10 条；remove 必须显式
+
+===/<repository>/src/mcp/===
+books-server.ts[IE5M]: F:暴露三本明文册子的 stdio MCP 服务 | R:code:src/ledger/tool.ts,code:src/excerpt/tool.ts,code:antigravity/server.mjs | A:createBooksMcpHandler,startBooksMcpServer | S:仅暴露 ledger/corrections/excerpt；stdout 严格只写 JSON-RPC 行；零内存缓存实时共用 dataDir
 
 ===/<repository>/src/weekly/===
 report.ts[DW5M]: F:管理周报锚点、生成与保留 | R:code:src/weekly/collect.ts,code:src/core/orchestrator.ts,code:src/vault/vault.ts | A:weeklyDue,saveWeeklyReport,listWeeklyReports | S:首份在锚点满 7 天后；LLM 失败回落模板；默认保留 3 份
@@ -221,7 +225,7 @@ npm test
 ```
 
 - `typecheck`：TypeScript strict 检查。
-- `build`：生成 `dist/index.js`、`dist/cli/index.js` 与类型声明；会改动 `dist/`。
+- `build`：生成 `dist/index.js`、`dist/cli/index.js`、`dist/mcp/books-server.js` 与类型声明；会改动 `dist/`。
 - `check:client`：浏览器客户端语法检查。
 - `check:panel`：七标签面板、只读态、晚注册 RPC 与点击面冒烟测试。
 - `test`：全部 `tests/*.test.ts`。

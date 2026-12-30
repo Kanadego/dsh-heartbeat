@@ -9,6 +9,7 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { PathGuard } from '../core/path-guard.js';
+import { withFileLock, type FileLockOpts } from '../core/file-lock.js';
 import { readText, writeText } from '../vault/vault.js';
 
 export interface ExcerptEntry {
@@ -44,33 +45,53 @@ export function readExcerpts(guard: PathGuard, file: string): { entries: Excerpt
   return { entries, rawLines };
 }
 
-/** Append one clipping, stamped with the local wall clock (like the ledger). */
-export function appendExcerpt(guard: PathGuard, file: string, text: string, now = Date.now()): ExcerptEntry {
+/** Append one clipping, stamped with the local wall clock (like the ledger).
+ *  Guarded by the file's cross-process lock so DSH, CLI and external MCP hosts
+ *  sharing one dataDir cannot drop each other's read-modify-write. */
+export function appendExcerpt(
+  guard: PathGuard,
+  file: string,
+  text: string,
+  now = Date.now(),
+  lockOpts?: FileLockOpts,
+): ExcerptEntry {
   const trimmed = text.trim();
   if (!trimmed) throw new Error('excerpt must not be empty');
-  const d = new Date(now);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const entry: ExcerptEntry = {
-    id: randomUUID().slice(0, 6),
-    date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
-    time: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
-    text: trimmed.replace(/\r?\n/g, ' '),
-  };
-  const { rawLines } = readExcerpts(guard, file);
-  rawLines.push(renderEntry(entry));
-  writeText(guard, file, rawLines.join('\n').replace(/\n*$/, '\n'));
-  return entry;
+  return withFileLock(file, () => {
+    const d = new Date(now);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const entry: ExcerptEntry = {
+      id: randomUUID().slice(0, 6),
+      date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+      time: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
+      text: trimmed.replace(/\r?\n/g, ' '),
+    };
+    const { rawLines } = readExcerpts(guard, file);
+    rawLines.push(renderEntry(entry));
+    writeText(guard, file, rawLines.join('\n').replace(/\n*$/, '\n'));
+    return entry;
+  }, lockOpts);
 }
 
 /** Tear one page out by id (preferred) or unique text substring. Unlike the
- *  ledger there is no done-state: a clipping either stays or is gone. */
-export function removeExcerpt(guard: PathGuard, file: string, key: string): ExcerptEntry | null {
-  const { rawLines, entries } = readExcerpts(guard, file);
-  const target = entries.find((e) => e.id === key || e.text.includes(key));
-  if (!target) return null;
-  const out = rawLines.filter((line) => !line.startsWith(`- [${target.date} ${target.time}][#${target.id}] `));
-  writeText(guard, file, out.join('\n').replace(/\n*$/, '\n'));
-  return target;
+ *  ledger there is no done-state: a clipping either stays or is gone.
+ *  Runs under the file's cross-process lock so concurrent writers stay intact. */
+export function removeExcerpt(
+  guard: PathGuard,
+  file: string,
+  key: string,
+  lockOpts?: FileLockOpts,
+): ExcerptEntry | null {
+  return withFileLock(file, () => {
+    const { rawLines, entries } = readExcerpts(guard, file);
+    const target = entries.find((e) => e.id === key || e.text.includes(key));
+    if (!target) return null;
+    const prefix = `- [${target.date} ${target.time}][#${target.id}] `;
+    const idx = rawLines.findIndex((line) => line.startsWith(prefix));
+    const out = idx >= 0 ? rawLines.filter((_, i) => i !== idx) : rawLines;
+    writeText(guard, file, out.join('\n').replace(/\n*$/, '\n'));
+    return target;
+  }, lockOpts);
 }
 
 /** The tail of the notebook, oldest-first among the newest `limit` entries. */

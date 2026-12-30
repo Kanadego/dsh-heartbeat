@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "books": {
+      "command": "node",
+      "args": ["./server.mjs"]
+    }
+  }
+}

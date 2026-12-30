@@ -34,6 +34,10 @@
       "types": "./dist/cli/index.d.ts",
       "default": "./dist/cli/index.js"
     },
+    "./mcp/books-server": {
+      "types": "./dist/mcp/books-server.d.ts",
+      "default": "./dist/mcp/books-server.js"
+    },
     "./client": "./client.js",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
@@ -41,6 +45,7 @@
   },
   "files": [
     "dist",
+    "antigravity",
     "config",
     "assets",
     "client.js",
